@@ -7,7 +7,9 @@
 # Steps (operator):
 #   1. Build: ./scripts/build-contracts.sh --check
 #   2. Encode init args with this script (or POST /api/v1/tx/encode/mint-init).
-#   3. Deploy bbc_nft_mint.wasm, then call init with the encoded args (value = 0).
+#   3. BBC runs init inside the deploy transaction itself. Put the encoded init
+#      args directly on the deploy transaction (value = 0). There is no separate
+#      follow-up init call.
 #   4. Start the indexer with --contract <market bech32m> --mint-contract <mint bech32m>.
 #   5. Never paste private keys into this repository. Never broadcast from this script.
 set -euo pipefail
@@ -79,9 +81,10 @@ print("mint_args_hex    ")
 print()
 print("Regtest:")
 print("  1. Start a local BBC node and fund the deployer.")
-print("  2. Deploy contracts/nft-mint wasm; record the bech32m contract address (rbbc1...).")
-print("  3. Call init with args_hex above and value 0. Confirm CollectionCreated / MintConfigured logs.")
-print("  4. cargo run -p bbc-nft-indexer -- --contract <market rbbc1...> --mint-contract <mint rbbc1...> --rpc http://127.0.0.1:8645/rpc")
+print("  2. Deploy contracts/nft-mint wasm with args_hex on the deploy transaction itself (value = 0).")
+print("     BBC runs init inside that deploy tx; do not send a separate follow-up init call.")
+print("     Record the bech32m contract address (rbbc1...) and confirm CollectionCreated / MintConfigured logs.")
+print("  3. cargo run -p bbc-nft-indexer -- --contract <market rbbc1...> --mint-contract <mint rbbc1...> --rpc http://127.0.0.1:8645/rpc")
 print("Mainnet:")
 print("  Repeat the same steps with bbc1... addresses after an independent review.")
 print("  This script never broadcasts and never loads private keys.")

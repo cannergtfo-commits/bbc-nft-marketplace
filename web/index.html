@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Blazar Bazaar — BBC NFT Marketplace</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
 </head>
 <body>
   <header class="topbar">
@@ -68,6 +69,40 @@
     </div>
   </div>
 
+  <!-- Interactive Byzantine tesserae reveal, shown after a mint or demo preview -->
+  <div id="reveal-backdrop" class="reveal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reveal-title">
+    <div class="reveal-modal" id="reveal-modal">
+      <button id="reveal-close" class="btn-icon reveal-close" aria-label="Close reveal">✕</button>
+      <div id="reveal-mythic" class="reveal-mythic hidden"></div>
+      <p class="mint-kicker" id="reveal-kicker">Imperial Tesserae</p>
+      <h2 id="reveal-title">Your mosaic is unsealed</h2>
+      <p id="reveal-copy" class="reveal-copy"></p>
+      <div class="reveal-stage">
+        <canvas id="reveal-unseal" class="reveal-unseal" width="420" height="420" aria-hidden="true"></canvas>
+        <div id="reveal-card" class="reveal-card" tabindex="0">
+          <div class="reveal-card-art">
+            <img id="reveal-art" alt="" />
+            <div class="reveal-sheen" aria-hidden="true"></div>
+          </div>
+          <div class="reveal-card-meta">
+            <strong id="reveal-name"></strong>
+            <span id="reveal-token" class="mono"></span>
+          </div>
+        </div>
+      </div>
+      <div id="reveal-tx" class="reveal-tx"></div>
+      <div id="reveal-traits" class="traits-grid"></div>
+      <div class="reveal-actions">
+        <button class="btn-primary" id="reveal-sparkle">Sparkle Tesserae</button>
+        <a class="btn-secondary" id="reveal-view" href="#mint">View on Blazar Bazaar</a>
+        <a class="btn-secondary" id="reveal-list" href="#mint">List for Sale</a>
+        <button class="btn-secondary" id="reveal-share">Copy Share Text</button>
+        <button class="btn-secondary" id="reveal-again">Mint Another</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/mint-art.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

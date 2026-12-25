@@ -89,6 +89,7 @@ pub struct MintRecentDto {
     pub metadata_uri: String,
     pub traits: serde_json::Value,
     pub minted_height: u64,
+    pub txid: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,6 +107,7 @@ pub struct MintStatusDto {
     pub provenance: String,
     pub mint_code_hash: &'static str,
     pub recent_mints: Vec<MintRecentDto>,
+    pub explorer_base_url: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1868,12 +1870,14 @@ impl Db {
             provenance: crate::codec::IMPERIAL_PROVENANCE.to_string(),
             mint_code_hash: crate::codec::MINT_CODE_HASH,
             recent_mints: recent,
+            explorer_base_url: String::new(),
         })
     }
 
     pub fn recent_mints(&self, limit: i64) -> Result<Vec<MintRecentDto>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.coll_id, i.item_id, i.name, i.owner, COALESCE(i.image_uri, ''), COALESCE(i.metadata_uri, ''), i.traits_json, i.minted_height
+            "SELECT i.coll_id, i.item_id, i.name, i.owner, COALESCE(i.image_uri, ''), COALESCE(i.metadata_uri, ''), i.traits_json, i.minted_height,
+                    COALESCE((SELECT a.txid FROM activity a WHERE a.event_type = 'Mint' AND a.coll_id = i.coll_id AND a.item_id = i.item_id ORDER BY a.id DESC LIMIT 1), '')
              FROM items i WHERE i.origin = 'mint' OR i.origin = 'demo-mint'
              ORDER BY i.minted_height DESC, length(i.item_id) DESC, i.item_id DESC LIMIT ?1",
         )?;
@@ -1891,6 +1895,7 @@ impl Db {
                     traits: serde_json::from_str(&traits_json)
                         .unwrap_or_else(|_| serde_json::json!([])),
                     minted_height: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    txid: r.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

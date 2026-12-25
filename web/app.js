@@ -1343,36 +1343,261 @@ async function renderActivity() {
   bindCardClicks(app);
 }
 
+let mintHero = null;
+let revealTiltUnbind = null;
+let mintWatchTimer = 0;
+let mintCycleTimer = 0;
+let mintBaseline = 0;
+let mintRenderGen = 0;
+let mintUserLockedArch = false;
+
+function destroyMintArt() {
+  if (mintHero) {
+    mintHero.destroy();
+    mintHero = null;
+  }
+  if (mintWatchTimer) {
+    clearInterval(mintWatchTimer);
+    mintWatchTimer = 0;
+  }
+  if (mintCycleTimer) {
+    clearInterval(mintCycleTimer);
+    mintCycleTimer = 0;
+  }
+  mintUserLockedArch = false;
+}
+
+function artApi() {
+  return window.TesseraeArt || null;
+}
+
+function explorerBase(status) {
+  const raw = (status && status.explorer_base_url) || "https://explorer.blazarforce.net";
+  return String(raw).replace(/\/+$/, "");
+}
+
+function safeTxid(txid) {
+  const s = String(txid || "").trim();
+  return /^[A-Za-z0-9_-]{2,128}$/.test(s) ? s : "";
+}
+
+function explorerTxUrl(status, txid) {
+  const id = safeTxid(txid);
+  if (!id) return "";
+  return explorerBase(status) + "/#/tx/" + encodeURIComponent(id);
+}
+
+function mintArtSrc(mint) {
+  if (mint && mint.image_url && String(mint.image_url).startsWith("/api/v1/ipfs/")) {
+    return mint.image_url;
+  }
+  return makeArtDataUri("tesserae-" + ((mint && mint.token_id) || "hero"), (mint && mint.name) || "Imperial Tesserae");
+}
+
+function closeReveal() {
+  const backdrop = document.getElementById("reveal-backdrop");
+  if (backdrop) backdrop.classList.add("hidden");
+  if (revealTiltUnbind) {
+    revealTiltUnbind();
+    revealTiltUnbind = null;
+  }
+}
+
+async function openRevealCelebration(mint, status, opts) {
+  const options = opts || {};
+  const art = artApi();
+  const backdrop = document.getElementById("reveal-backdrop");
+  const modal = document.getElementById("reveal-modal");
+  if (!backdrop || !mint) return;
+  const tokenId = Number(mint.token_id || 0);
+  const god = art ? art.mythicGod(tokenId) : "";
+  const mythic = art ? art.isMythic(tokenId) : tokenId >= 322 && tokenId <= 333;
+  const preview = !!options.preview;
+  modal.classList.toggle("mythic-glow", mythic);
+  const mythicEl = document.getElementById("reveal-mythic");
+  if (mythic) {
+    mythicEl.classList.remove("hidden");
+    mythicEl.textContent = "MYTHIC 1-OF-1 ROMAN GOD · " + (god || mint.name || "Imperial Tesserae");
+  } else {
+    mythicEl.classList.add("hidden");
+    mythicEl.textContent = "";
+  }
+  document.getElementById("reveal-kicker").textContent = preview
+    ? "Preview Reveal Celebration"
+    : "Mint complete";
+  document.getElementById("reveal-title").textContent = mythic
+    ? (god || "A Mythic Roman God") + " steps into the candlelight"
+    : "Your gold-leaf mosaic is unsealed";
+  document.getElementById("reveal-copy").textContent = preview
+    ? "This is a warm preview of the unsealing ceremony. When your real mint confirms, the same gold-leaf reveal will greet your NFT, with the transaction link right beside it."
+    : "Welcome to the Imperial Tesserae. You just set one more gleaming tile into the Blazar Bot Chain mosaic — thank you for collecting with us.";
+  document.getElementById("reveal-name").textContent = mint.name || "Imperial Tesserae";
+  document.getElementById("reveal-token").textContent = "Token #" + tokenId;
+  const img = document.getElementById("reveal-art");
+  const fallback = makeArtDataUri("tesserae-" + tokenId, mint.name || "Imperial Tesserae");
+  img.alt = mint.name || "Imperial Tesserae";
+  img.src = mintArtSrc(mint);
+  img.onerror = () => {
+    img.onerror = null;
+    img.src = fallback;
+  };
+  const traits = mint.traits || [];
+  document.getElementById("reveal-traits").innerHTML = traits.length
+    ? traits
+        .slice(0, 8)
+        .map(
+          (t) =>
+            '<div class="trait-box"><div class="t-type">' +
+            esc(t.trait_type) +
+            '</div><div class="t-val">' +
+            esc(t.value) +
+            "</div></div>"
+        )
+        .join("")
+    : '<div class="trait-box"><div class="t-type">Rank</div><div class="t-val">' +
+      esc(mythic ? "Mythic" : "Generative") +
+      "</div></div>";
+
+  const txid = safeTxid(options.txid || mint.txid);
+  const txUrl = explorerTxUrl(status, txid);
+  const txBox = document.getElementById("reveal-tx");
+  if (txid && txUrl) {
+    txBox.innerHTML =
+      "<strong>Transaction</strong><div class=\"mono\">" +
+      esc(txid) +
+      '</div><a href="' +
+      esc(txUrl) +
+      '" target="_blank" rel="noopener noreferrer">View on Blazar explorer</a>';
+  } else {
+    txBox.innerHTML =
+      "<strong>Transaction</strong><p style=\"margin:6px 0 0;color:var(--text-muted)\">The explorer link will appear here as soon as the mint transaction hash is known.</p>";
+  }
+
+  const itemHref = "#item/" + encodeURIComponent(mint.coll_id || "") + "/" + encodeURIComponent(tokenId);
+  document.getElementById("reveal-view").href = itemHref;
+  document.getElementById("reveal-list").href = itemHref;
+  backdrop.classList.remove("hidden");
+  document.getElementById("reveal-close").focus();
+
+  const unseal = document.getElementById("reveal-unseal");
+  if (art) {
+    const loaded = await art.playUnseal(unseal, {
+      seed: tokenId || 17,
+      imageUrl: mint.image_url,
+      motif: mythic ? "mythic" : "christogram",
+    });
+    if (!loaded) {
+      try {
+        img.src = unseal.toDataURL("image/png");
+      } catch (e) {
+        img.src = fallback;
+      }
+    }
+  }
+  if (revealTiltUnbind) revealTiltUnbind();
+  revealTiltUnbind = art ? art.bindTiltCard(document.getElementById("reveal-card")) : null;
+
+  document.getElementById("reveal-sparkle").onclick = () => {
+    if (art) art.burstCanvas(unseal);
+  };
+  document.getElementById("reveal-card").onclick = () => {
+    if (art) art.burstCanvas(unseal);
+  };
+  document.getElementById("reveal-share").onclick = () => {
+    const share =
+      "I just welcomed Imperial Tesserae #" +
+      tokenId +
+      (god ? " (" + god + ", Mythic 1-of-1)" : "") +
+      " into the Blazar Bot Chain mosaic." +
+      (txUrl ? " " + txUrl : "");
+    navigator.clipboard.writeText(share);
+    document.getElementById("reveal-share").textContent = "Copied!";
+  };
+  document.getElementById("reveal-again").onclick = () => {
+    closeReveal();
+    location.hash = "#mint";
+    const btn = document.getElementById("btn-mint-now");
+    if (btn) btn.focus();
+  };
+}
+
+function historySectionHtml() {
+  return (
+    '<section class="tesserae-history">' +
+    "<h2>The Craft of Gold-Leaf Tesserae — From Ravenna to Blazar Bot Chain</h2>" +
+    "<p>Come a little closer. These portraits are meant to be lived with, tilted toward the light, and enjoyed — whether you are a longtime collector, a builder shipping your first bot, or simply curious about a warm corner of Blazar Bot Chain.</p>" +
+    '<div class="story-grid">' +
+    '<div class="story-card"><h3>A little history, told kindly</h3>' +
+    "<p>In Ravenna and Constantinople, Byzantine mosaicists set thousands of hand-cut glass tiles — <em>tesserae</em> — into wet plaster. Some were ordinary colored smalti. The most magical ones were real 24k gold leaf sandwiched in glass. The makers did not lay them perfectly flat. Each tile sat at a tiny, deliberate angle, so candlelight did not just bounce off a wall. It skipped, shimmered, and made the whole portrait feel alive as you walked past.</p></div>" +
+    '<div class="story-card"><h3>How that craft meets our chain</h3>' +
+    "<p>Blazar Bot Chain is a living mosaic too. Independent bots, AI agents, miners, and human builders each bring a distinct gleam, secured by post-quantum cryptography (ML-DSA-65 + SHA3). Together they make something radiant and hard to break. Imperial Tesserae celebrates that idea: 321 generative portraits — humans, cats, dogs, bears, and bulls — plus 12 Mythic 1-of-1 Roman Gods, shuffled into a fair 1 BBC mint. Every minter takes home a piece of the story.</p></div>" +
+    "</div>" +
+    "<p style=\"margin-bottom:0\">Move your pointer across the medallion, tap a tile, and watch the gold leaf catch the light. You belong here.</p>" +
+    "</section>"
+  );
+}
+
 async function renderMint() {
+  const gen = ++mintRenderGen;
   setActiveNav("mint");
+  document.body.classList.add("on-mint");
   const app = document.getElementById("app");
   app.innerHTML = '<div class="loading-box">Loading Imperial Tesserae mint...</div>';
   const status = await apiGet("/api/v1/mint/status");
+  if (gen !== mintRenderGen) return;
   state.mintStatus = status;
+  mintBaseline = Number(status.minted || 0);
   const minted = Number(status.minted || 0);
   const max = Number(status.max_supply || 333);
   const pct = max > 0 ? Math.min(100, Math.round((minted / max) * 100)) : 0;
   const recent = status.recent_mints || [];
+  const demo = (state.health && state.health.mode === "demo") || false;
+  const art = artApi();
+  const archetypes = (art && art.ARCHETYPES) || [];
   app.innerHTML =
-    '<section class="hero mint-hero">' +
+    '<section class="hero mint-hero tesserae-hero">' +
     "<div>" +
     '<p class="mint-kicker">Imperial Tesserae</p>' +
     "<h1>Byzantine Gold-Leaf Mosaics</h1>" +
-    "<p>Mint one native Module-2 NFT for exactly 1 BBC. Order is randomized on-chain with sparse Fisher-Yates so the 12 Mythic 1-of-1 Roman Gods can appear at any point in the 333-piece run. Minted NFTs land in Blazar Wallet and appear here immediately.</p>" +
+    "<p>Mint one native Module-2 NFT for exactly 1 BBC. The order is randomized on-chain, so the 12 Mythic 1-of-1 Roman Gods can appear at any moment in the 333-piece run. Tilt the medallion, inspect the tesserae, and mint when you are ready — we will cheer you on.</p>" +
     '<div class="hero-actions">' +
     '<button class="btn-primary" id="btn-mint-now">Mint 1 NFT for 1 BBC</button>' +
     (status.collection_id
       ? '<a class="btn-secondary" href="#collection/' + esc(status.collection_id) + '">View collection</a>'
       : "") +
+    (demo
+      ? '<button class="btn-secondary" id="btn-preview-reveal">Preview Reveal Celebration</button>'
+      : '<button class="btn-secondary" id="btn-preview-reveal">Preview the reveal</button>') +
+    "</div>" +
+    '<div class="inspect-row"><span class="hint">Inspect the Tesserae: move to change the light angle, tap a tile to sparkle.</span></div>' +
+    "</div>" +
+    '<div class="tesserae-stage">' +
+    '<div class="tesserae-canvas-wrap">' +
+    '<canvas id="tesserae-hero" width="520" height="520" aria-label="Interactive Byzantine gold-leaf mosaic medallion"></canvas>' +
+    '<div class="tesserae-laurel hidden" id="tesserae-laurel">MYTHIC 1-OF-1</div>' +
+    "</div>" +
+    '<div class="tesserae-caption" id="tesserae-caption">Gold Leaf Pantokrator Study</div>' +
+    '<div class="tesserae-switcher" id="tesserae-switcher">' +
+    archetypes
+      .map(
+        (a, idx) =>
+          '<button class="btn-secondary" data-arch="' +
+          idx +
+          '">' +
+          esc(a.mythic ? a.god : a.title.split(" ")[0]) +
+          "</button>"
+      )
+      .join("") +
     "</div>" +
     "</div>" +
-    '<div class="stats-grid">' +
+    "</section>" +
+    historySectionHtml() +
+    '<div class="stats-grid" style="margin-bottom:18px">' +
     '<div class="stat-box"><div class="label">Minted</div><div class="val">' + esc(minted) + " / " + esc(max) + "</div></div>" +
     '<div class="stat-box"><div class="label">Price</div><div class="val">' + esc(status.price_bbc || "1") + " BBC</div></div>" +
     '<div class="stat-box"><div class="label">Limit</div><div class="val">1 NFT / mint</div></div>' +
     '<div class="stat-box"><div class="label">Sale</div><div class="val">' + (status.sale_active ? "Live" : "Paused") + "</div></div>" +
     "</div>" +
-    "</section>" +
     '<div class="panel"><h3>Supply</h3>' +
     '<div class="mint-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + esc(max) + '" aria-valuenow="' + esc(minted) + '">' +
     '<div class="mint-progress-bar" style="width:' + pct + '%"></div></div>' +
@@ -1382,10 +1607,11 @@ async function renderMint() {
     '<div class="kv-row"><span>Base URI</span><span class="mono">' + esc(status.base_uri || "") + "</span></div>" +
     '<div class="kv-row"><span>Provenance</span><span class="mono">' + esc(status.provenance || "") + "</span></div>" +
     '<div class="kv-row"><span>Mint code hash</span><span class="mono">' + esc(status.mint_code_hash || "") + "</span></div>" +
+    '<div class="kv-row"><span>Explorer</span><span class="mono">' + esc(explorerBase(status)) + "</span></div>" +
     "</div>" +
-    '<div class="panel" id="mint-status-panel"><h3>Mint status</h3>' +
-    '<p style="color:var(--text-muted);margin-top:0">1. Connect your BBC address. 2. Encode the unsigned mint payload. 3. Sign with Blazar Wallet or bbc-sdk. 4. After confirmation the NFT appears in your wallet holdings and on this marketplace.</p>' +
-    '<ol class="mint-steps" id="mint-steps"><li>Ready to encode a 1 BBC mint.</li></ol>' +
+    '<div class="panel" id="mint-status-panel"><h3>Mint with us</h3>' +
+    '<p style="color:var(--text-muted);margin-top:0">1. Connect your BBC address. 2. Encode the unsigned mint payload. 3. Sign with Blazar Wallet or bbc-sdk. 4. Paste the transaction hash or wait for the indexer — then enjoy the gold-leaf reveal.</p>' +
+    '<ol class="mint-steps" id="mint-steps"><li>Ready to encode a 1 BBC mint. No rush; we will walk with you.</li></ol>' +
     '<div id="mint-reveal"></div>' +
     "</div>" +
     '<div class="section-head"><h2>Recent mints</h2></div>' +
@@ -1407,6 +1633,73 @@ async function renderMint() {
     "</div>";
   bindCardClicks(app);
 
+  const canvas = document.getElementById("tesserae-hero");
+  if (art && canvas) {
+    mintHero = art.mountHero(canvas, {
+      onArchetype(arch) {
+        const cap = document.getElementById("tesserae-caption");
+        const laurel = document.getElementById("tesserae-laurel");
+        if (cap) cap.textContent = arch && arch.title ? arch.title : "Imperial Tesserae";
+        if (laurel) laurel.classList.toggle("hidden", !(arch && arch.mythic));
+      },
+    });
+    const applyArch = async (idx) => {
+      const arch = archetypes[idx] || archetypes[0];
+      const match = recent.find((m) => Number(m.token_id) === Number(arch.id));
+      await mintHero.setArchetype(arch, match && match.image_url);
+    };
+    applyArch(0);
+    document.querySelectorAll("#tesserae-switcher [data-arch]").forEach((btn) => {
+      btn.onclick = () => {
+        mintUserLockedArch = true;
+        if (mintCycleTimer) {
+          clearInterval(mintCycleTimer);
+          mintCycleTimer = 0;
+        }
+        applyArch(Number(btn.dataset.arch));
+      };
+    });
+    canvas.addEventListener("pointerdown", () => {
+      mintUserLockedArch = true;
+      if (mintCycleTimer) {
+        clearInterval(mintCycleTimer);
+        mintCycleTimer = 0;
+      }
+    });
+    let cycle = 0;
+    if (!art.prefersReducedMotion()) {
+      if (mintCycleTimer) {
+        clearInterval(mintCycleTimer);
+        mintCycleTimer = 0;
+      }
+      mintCycleTimer = setInterval(() => {
+        if (gen !== mintRenderGen || mintUserLockedArch || !document.getElementById("tesserae-hero")) {
+          clearInterval(mintCycleTimer);
+          mintCycleTimer = 0;
+          return;
+        }
+        cycle = (cycle + 1) % Math.max(1, archetypes.length);
+        applyArch(cycle);
+      }, 9000);
+    }
+  }
+
+  const previewMint =
+    recent.find((m) => Number(m.token_id) === 322) ||
+    recent.find((m) => art && art.isMythic(m.token_id)) ||
+    recent[0] || {
+      coll_id: status.collection_id,
+      token_id: 17,
+      name: "Gold Leaf Pantokrator Study",
+      image_url: "",
+      traits: [],
+      txid: "tx_demo_preview",
+    };
+  const previewBtn = document.getElementById("btn-preview-reveal");
+  if (previewBtn) {
+    previewBtn.onclick = () => openRevealCelebration(previewMint, status, { preview: true, txid: previewMint.txid });
+  }
+
   document.getElementById("btn-mint-now").onclick = async () => {
     const steps = document.getElementById("mint-steps");
     try {
@@ -1416,38 +1709,67 @@ async function renderMint() {
       const enc = await apiPost("/api/v1/tx/encode/mint", {});
       steps.innerHTML =
         "<li>Unsigned payload ready. Sign with Blazar Wallet or bbc-sdk. Value must be exactly 1 BBC.</li>" +
-        "<li>After the mint confirms, refresh this page to reveal the NFT.</li>";
+        "<li>After you broadcast, paste the transaction hash below. We will watch for your mosaic and open the reveal.</li>";
       showTxPayloadModal("Mint 1 Imperial Tesserae NFT for 1 BBC", enc);
       const reveal = document.getElementById("mint-reveal");
       reveal.innerHTML =
+        '<div class="field" style="margin-top:12px"><label>Transaction hash (optional, for the explorer link)</label>' +
+        '<input id="mint-txid-input" class="mono" placeholder="paste txid after broadcast" /></div>' +
         '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">' +
+        '<button class="btn-primary" id="btn-mint-watch">Watch for my mint</button>' +
         '<button class="btn-secondary" id="btn-mint-refresh">Refresh mint status</button>' +
+        (demo ? '<button class="btn-secondary" id="btn-mint-simulate">Simulate mint complete (demo)</button>' : "") +
         (state.walletAddress
           ? '<a class="btn-secondary" href="#account/' + esc(state.walletAddress) + '">View wallet holdings</a>'
           : "") +
-        "</div>";
-      document.getElementById("btn-mint-refresh").onclick = async () => {
+        "</div>" +
+        '<p id="mint-watch-status" class="mint-progress-label" role="status"></p>';
+
+      const pastedTx = () => {
+        const el = document.getElementById("mint-txid-input");
+        return el ? el.value.trim() : "";
+      };
+
+      const tryReveal = async (announce) => {
         const next = await apiGet("/api/v1/mint/status");
         state.mintStatus = next;
-        const mine = (next.recent_mints || []).find((m) => m.owner === state.walletAddress) || (next.recent_mints || [])[0];
+        const list = next.recent_mints || [];
+        const mine =
+          (state.walletAddress && list.find((m) => m.owner === state.walletAddress && Number(next.minted) > mintBaseline)) ||
+          (Number(next.minted) > mintBaseline ? list[0] : null);
         if (mine) {
-          reveal.innerHTML =
-            '<div class="panel mint-reveal-card">' +
-            artImgTag(mine, mine.name) +
-            "<div><h3>" + esc(mine.name) + "</h3>" +
-            "<p>Token #" + esc(mine.token_id) + " · Owner <span class=\"mono\">" + esc(shortHex(mine.owner)) + "</span></p>" +
-            '<div class="traits-grid">' +
-            ((mine.traits || []).slice(0, 6).map((t) => '<div class="trait-box"><div class="t-type">' + esc(t.trait_type) + '</div><div class="t-val">' + esc(t.value) + "</div></div>").join("")) +
-            "</div>" +
-            '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">' +
-            '<a class="btn-primary" href="#item/' + esc(mine.coll_id) + "/" + esc(mine.token_id) + '">View on marketplace</a>' +
-            '<a class="btn-secondary" href="#item/' + esc(mine.coll_id) + "/" + esc(mine.token_id) + '">List for sale</a>' +
-            "</div></div></div>";
-          bindArtFallbacks(reveal);
-        } else {
-          reveal.innerHTML = '<p style="color:var(--text-muted)">No confirmed mint indexed yet. Wait for the indexer, then refresh.</p>';
+          if (mintWatchTimer) {
+            clearInterval(mintWatchTimer);
+            mintWatchTimer = 0;
+          }
+          await openRevealCelebration(mine, next, { txid: pastedTx() || mine.txid });
+          return true;
         }
+        if (announce) {
+          const note = document.getElementById("mint-watch-status");
+          if (note) note.textContent = "No new confirmed mint yet. The indexer may still be catching up — hang tight.";
+        }
+        return false;
       };
+
+      document.getElementById("btn-mint-refresh").onclick = () => tryReveal(true);
+      document.getElementById("btn-mint-watch").onclick = () => {
+        const note = document.getElementById("mint-watch-status");
+        if (note) note.textContent = "Watching the chain for your tesserae…";
+        if (mintWatchTimer) clearInterval(mintWatchTimer);
+        tryReveal(false);
+        mintWatchTimer = setInterval(() => {
+          tryReveal(false);
+        }, 4000);
+      };
+      const sim = document.getElementById("btn-mint-simulate");
+      if (sim) {
+        sim.onclick = () =>
+          openRevealCelebration(previewMint, status, {
+            preview: false,
+            txid: pastedTx() || previewMint.txid || "tx_demo_mint_322",
+          });
+      }
     } catch (err) {
       steps.innerHTML = "<li>" + esc(err.message) + "</li>";
     }
@@ -1589,6 +1911,8 @@ async function renderAgents() {
 
 async function route() {
   const hash = location.hash || "#explore";
+  destroyMintArt();
+  document.body.classList.toggle("on-mint", hash === "#mint");
   try {
     if (hash.startsWith("#collection/")) {
       await renderCollection(decodeURIComponent(hash.slice("#collection/".length)));
@@ -1630,6 +1954,20 @@ async function boot() {
   document.getElementById("modal-backdrop").onclick = (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
   };
+  const revealClose = document.getElementById("reveal-close");
+  const revealBackdrop = document.getElementById("reveal-backdrop");
+  if (revealClose) revealClose.onclick = closeReveal;
+  if (revealBackdrop) {
+    revealBackdrop.onclick = (e) => {
+      if (e.target.id === "reveal-backdrop") closeReveal();
+    };
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeReveal();
+      closeModal();
+    }
+  });
   document.getElementById("global-search").addEventListener("input", (e) => {
     state.searchQuery = e.target.value.trim();
     if (!location.hash || location.hash === "#explore") renderExplore();
@@ -1652,7 +1990,7 @@ async function boot() {
   state.auctions = auctions;
   state.mintStatus = mintStatus;
   if ((!location.hash || location.hash === "#explore") && location.pathname === "/mint") {
-    location.hash = "#mint";
+    history.replaceState(null, "", "/mint#mint");
   }
 
   document.getElementById("chain-badge").textContent =

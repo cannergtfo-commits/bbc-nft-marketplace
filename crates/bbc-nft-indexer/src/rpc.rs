@@ -1092,6 +1092,7 @@ mod tests {
             market_contract: CONTRACT.to_string(),
             mint_contract: String::new(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: crate::api::DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
         let app = crate::api::build_router(state);
         let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {

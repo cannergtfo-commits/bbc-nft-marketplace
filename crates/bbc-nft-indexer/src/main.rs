@@ -36,6 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mint_contract = env::var("BBC_MINT_CONTRACT").unwrap_or_default();
     let mut ipfs_gateway =
         env::var("BBC_IPFS_GATEWAY").unwrap_or_else(|_| "https://ipfs.io/ipfs".to_string());
+    let mut explorer_base_url = env::var("BBC_EXPLORER_URL")
+        .unwrap_or_else(|_| crate::api::DEFAULT_EXPLORER_BASE_URL.to_string());
     let mut demo = env::var("BBC_NFT_DEMO")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
@@ -78,6 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i = i.saturating_add(1);
                 if let Some(v) = args.get(i) {
                     ipfs_gateway = v.clone();
+                }
+            }
+            "--explorer-url" => {
+                i = i.saturating_add(1);
+                if let Some(v) = args.get(i) {
+                    explorer_base_url = v.clone();
                 }
             }
             _ => {}
@@ -134,6 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         market_contract,
         mint_contract,
         ipfs_gateway,
+        explorer_base_url: crate::api::normalize_explorer_base_url(&explorer_base_url),
     };
 
     let app = build_router(state);

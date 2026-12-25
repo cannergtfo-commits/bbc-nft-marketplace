@@ -24,6 +24,30 @@ pub const CONTRACT_CODE_HASH: &str =
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const APP_JS: &str = include_str!("../../../web/app.js");
+const MINT_ART_JS: &str = include_str!("../../../web/mint-art.js");
+const FAVICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='16' fill='#2081e2'/><text x='16' y='22' text-anchor='middle' fill='#fff' font-size='18' font-family='sans-serif' font-weight='700'>B</text></svg>";
+
+/// Default Blazar Bot Chain explorer used to build `/#/tx/<txid>` links on the mint page.
+pub const DEFAULT_EXPLORER_BASE_URL: &str = "https://explorer.blazarforce.net";
+
+/// Accept an https explorer origin (or localhost http) and strip a trailing slash.
+pub fn normalize_explorer_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_EXPLORER_BASE_URL.to_string();
+    }
+    let allowed = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost");
+    let safe = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'));
+    if allowed && safe && !trimmed.contains(":///") {
+        trimmed.to_string()
+    } else {
+        DEFAULT_EXPLORER_BASE_URL.to_string()
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -32,6 +56,7 @@ pub struct AppState {
     pub market_contract: String,
     pub mint_contract: String,
     pub ipfs_gateway: String,
+    pub explorer_base_url: String,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +95,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mint", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
+        .route("/mint-art.js", get(serve_mint_art))
+        .route("/favicon.svg", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/collections", get(list_collections))
@@ -142,6 +170,28 @@ async fn serve_js() -> Response {
         .into_response()
 }
 
+async fn serve_favicon() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+        )],
+        FAVICON_SVG,
+    )
+        .into_response()
+}
+
+async fn serve_mint_art() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        MINT_ART_JS,
+    )
+        .into_response()
+}
+
 async fn health(State(st): State<AppState>) -> Response {
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
@@ -204,7 +254,14 @@ async fn mint_status(State(st): State<AppState>) -> Response {
         return lock_err_resp();
     };
     match db.mint_status(&st.mint_contract) {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            v.explorer_base_url = if st.explorer_base_url.is_empty() {
+                DEFAULT_EXPLORER_BASE_URL.to_string()
+            } else {
+                st.explorer_base_url.clone()
+            };
+            Json(v).into_response()
+        }
         Err(e) => db_err_resp("api", e),
     }
 }
@@ -254,8 +311,64 @@ async fn ipfs_proxy(State(st): State<AppState>, Path(path): Path<String>) -> Res
             )
                 .into_response()
         }
-        Err(_) => err_resp(StatusCode::BAD_GATEWAY, "ipfs gateway unavailable"),
+        Err(_) => {
+            if is_ipfs_image_path(&path) {
+                return ipfs_image_fallback(&path);
+            }
+            err_resp(StatusCode::BAD_GATEWAY, "ipfs gateway unavailable")
+        }
     }
+}
+
+fn is_ipfs_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".gif")
+}
+
+fn ipfs_image_fallback(path: &str) -> Response {
+    let mut h = 2166136261u32;
+    for b in path.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    let grounds = ["#1b3f8b", "#8b1e3f", "#0f6b4c", "#6d4e1d", "#3a2a16"];
+    let figures = ["#e8c547", "#f6e27a", "#f3e6c4", "#d4456a", "#2bb37f"];
+    let ground = grounds
+        .get((h as usize).checked_rem(grounds.len()).unwrap_or(0))
+        .copied()
+        .unwrap_or("#1b3f8b");
+    let figure = figures
+        .get(((h >> 5) as usize).checked_rem(figures.len()).unwrap_or(0))
+        .copied()
+        .unwrap_or("#e8c547");
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'>\
+         <defs><radialGradient id='g' cx='50%' cy='42%' r='62%'>\
+         <stop offset='0%' stop-color='#3a2a16'/>\
+         <stop offset='55%' stop-color='{ground}'/>\
+         <stop offset='100%' stop-color='#1b3f8b'/>\
+         </radialGradient></defs>\
+         <rect width='400' height='400' fill='url(#g)'/>\
+         <circle cx='200' cy='200' r='156' fill='none' stroke='#e8c547' stroke-width='12'/>\
+         <circle cx='200' cy='200' r='138' fill='none' stroke='#8b1e3f' stroke-width='4'/>\
+         <circle cx='200' cy='176' r='42' fill='#f3e6c4'/>\
+         <ellipse cx='200' cy='258' rx='62' ry='74' fill='{figure}'/>\
+         <path d='M128 168c18-46 126-46 144 0' fill='none' stroke='#f6e27a' stroke-width='8'/>\
+         </svg>"
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+        )],
+        svg,
+    )
+        .into_response()
 }
 
 pub async fn run_metadata_loop(db: SharedDb, gateway: String) {
@@ -970,7 +1083,7 @@ async fn tx_mint_init(State(st): State<AppState>, Json(req): Json<MintInitReq>) 
         calldata: Some(hex::encode(args)),
         derived_collection_id: None,
         metadata_sha3_hex: None,
-        note: "One-time init: creates the native Module-2 collection. Deploy bbc_nft_mint.wasm first. This encoder never broadcasts.".to_string(),
+        note: "BBC runs init inside the deploy transaction itself. Put these encoded init args on the deploy tx (value = 0). There is no separate follow-up init call. This encoder never broadcasts.".to_string(),
     })
     .into_response()
 }
@@ -995,6 +1108,7 @@ mod tests {
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -1040,12 +1154,56 @@ mod tests {
                 body.get("price_base").and_then(|v| v.as_str()),
                 Some("1000000000000000000")
             );
+            assert_eq!(
+                body.get("explorer_base_url").and_then(|v| v.as_str()),
+                Some(DEFAULT_EXPLORER_BASE_URL)
+            );
+            let recent = body
+                .get("recent_mints")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!recent.is_empty());
+            assert!(recent.iter().any(|m| {
+                m.get("txid")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| !t.is_empty())
+            }));
         }
 
         let mint_page = client.get(format!("{base}/mint")).send().await;
         assert!(mint_page.is_ok());
         if let Ok(r) = mint_page {
             assert_eq!(r.status(), 200);
+            let txt = r.text().await.unwrap_or_default();
+            assert!(txt.contains("mint-art.js"));
+            assert!(txt.contains("reveal-backdrop"));
+        }
+
+        let ipfs_img = client
+            .get(format!(
+                "{base}/api/v1/ipfs/bafybeigrnbf44oq557mipq36ntzac3pb4wxok77isqigxmdkzoq2p24lk4/322.jpg"
+            ))
+            .send()
+            .await;
+        assert!(ipfs_img.is_ok());
+        if let Ok(r) = ipfs_img {
+            assert_eq!(r.status(), 200);
+            let ctype = r
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(ctype.starts_with("image/"));
+        }
+
+        let mint_art = client.get(format!("{base}/mint-art.js")).send().await;
+        assert!(mint_art.is_ok());
+        if let Ok(r) = mint_art {
+            assert_eq!(r.status(), 200);
+            let txt = r.text().await.unwrap_or_default();
+            assert!(txt.contains("TesseraeArt"));
         }
 
         let auctions = client.get(format!("{base}/api/v1/auctions")).send().await;
@@ -1132,6 +1290,7 @@ mod tests {
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -1261,6 +1420,7 @@ mod tests {
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -1275,7 +1435,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let base = format!("http://{addr}");
-        for path in ["/", "/app.js"] {
+        for path in ["/", "/app.js", "/mint-art.js"] {
             let resp = client.get(format!("{base}{path}")).send().await;
             assert!(resp.is_ok(), "GET {path} failed");
             let Ok(r) = resp else { return };
@@ -1309,5 +1469,25 @@ mod tests {
             assert!(!csp.contains("connect-src *"));
         }
         server.abort();
+    }
+
+    #[test]
+    fn explorer_base_url_normalization() {
+        assert_eq!(
+            normalize_explorer_base_url("https://explorer.blazarforce.net/"),
+            "https://explorer.blazarforce.net"
+        );
+        assert_eq!(
+            normalize_explorer_base_url("javascript:alert(1)"),
+            DEFAULT_EXPLORER_BASE_URL
+        );
+        assert_eq!(
+            normalize_explorer_base_url("https://evil.example/<script>"),
+            DEFAULT_EXPLORER_BASE_URL
+        );
+        assert_eq!(
+            normalize_explorer_base_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
     }
 }
