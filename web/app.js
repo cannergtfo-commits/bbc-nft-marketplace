@@ -11,6 +11,11 @@ const state = {
   searchQuery: "",
   mintStatus: null,
   items: [],
+  profileTab: "collected",
+  profileCollection: "",
+  profileSearch: "",
+  profileSort: "recent",
+  profileAddress: "",
 };
 
 function esc(s) {
@@ -158,7 +163,16 @@ function makeArtDataUri(seed, label) {
 
 async function apiGet(path) {
   const res = await fetch(path);
-  if (!res.ok) throw new Error("HTTP " + res.status);
+  if (!res.ok) {
+    let msg = "HTTP " + res.status;
+    try {
+      const data = await res.json();
+      if (data && data.error) msg = data.error;
+    } catch (e) {
+      // Keep the HTTP status if the body is not JSON.
+    }
+    throw new Error(msg);
+  }
   return res.json();
 }
 
@@ -243,6 +257,45 @@ function walletModeLabel(mode) {
 
 function isBbcMainnetAddress(addr) {
   return /^bbc1q[02-9ac-hj-np-z]{6,90}$/.test(String(addr || ""));
+}
+
+function isProfileLookupAddress(addr) {
+  const s = String(addr || "").trim();
+  if (/^[0-9a-fA-F]{64}$/.test(s)) return true;
+  return /^(bbc1|tbbc1|rbbc1)[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{6,90}$/.test(s.toLowerCase());
+}
+
+function profileHref(addr) {
+  const s = String(addr || "").trim();
+  return s ? "#/profile/" + encodeURIComponent(s) : "#/profile";
+}
+
+function parseProfileRoute(hash) {
+  const h = String(hash || "");
+  if (h === "#/profile" || h === "#profile") return { match: true, address: "" };
+  if (h.startsWith("#/profile/")) return { match: true, address: decodeURIComponent(h.slice("#/profile/".length)) };
+  if (h.startsWith("#profile/")) return { match: true, address: decodeURIComponent(h.slice("#profile/".length)) };
+  if (h.startsWith("#account/")) return { match: true, address: decodeURIComponent(h.slice("#account/".length)) };
+  return { match: false, address: "" };
+}
+
+function explorerAddressUrl(addr) {
+  const base = String((state.mintStatus && state.mintStatus.explorer_base_url) || "https://explorer.blazarforce.net").replace(/\/$/, "");
+  return base + "/#/address/" + encodeURIComponent(addr);
+}
+
+async function copyText(value) {
+  const text = String(value || "");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
 }
 
 function cancelBridgeConnect() {
@@ -376,6 +429,7 @@ async function connectBlazarWallet() {
       finish();
       updateWalletButton();
       closeModal();
+      refreshProfileIfOpen();
       return;
     }
     if (data.status === "rejected") {
@@ -384,6 +438,10 @@ async function connectBlazarWallet() {
     }
   }
   failWith("Timed out waiting for approval in Blazar Wallet (60 seconds). Please retry.");
+}
+
+function refreshProfileIfOpen() {
+  if (parseProfileRoute(location.hash || "").match) route();
 }
 
 function updateWalletButton() {
@@ -483,7 +541,7 @@ function openWalletModal() {
     if (val) {
       setManualAddress(val);
       closeModal();
-      location.hash = "#account/" + encodeURIComponent(val);
+      location.hash = profileHref(val);
     }
   };
   document.getElementById("clear-wallet-btn").onclick = () => {
@@ -503,6 +561,7 @@ function setManualAddress(val) {
   }
   localStorage.removeItem("bbc_wallet_chain_id");
   updateWalletButton();
+  refreshProfileIfOpen();
 }
 
 async function disconnectWallet() {
@@ -513,6 +572,7 @@ async function disconnectWallet() {
   localStorage.removeItem("bbc_wallet_mode");
   localStorage.removeItem("bbc_wallet_chain_id");
   updateWalletButton();
+  refreshProfileIfOpen();
   const p = extensionProvider();
   if (wasExtension && p && typeof p.disconnect === "function") {
     try {
@@ -644,6 +704,7 @@ function attachExtensionListeners(provider) {
     state.walletAddress = next;
     localStorage.setItem("bbc_wallet_addr", next);
     updateWalletButton();
+    refreshProfileIfOpen();
   };
   const onDisconnect = () => {
     if (!isExtensionMode()) return;
@@ -671,6 +732,7 @@ function clearExtensionSession(reason) {
   localStorage.removeItem("bbc_wallet_mode");
   localStorage.removeItem("bbc_wallet_chain_id");
   updateWalletButton();
+  refreshProfileIfOpen();
   if (reason) extSetStatus("ext-status", reason, "");
 }
 
@@ -703,6 +765,7 @@ async function connectBlazarExtension() {
     attachExtensionListeners(p);
     updateWalletButton();
     closeModal();
+    refreshProfileIfOpen();
   } catch (err) {
     extSetStatus("ext-status", "Extension connection failed: " + extErrorMessage(err), "error");
     if (btn) btn.disabled = false;
@@ -1381,7 +1444,7 @@ async function renderItem(collId, itemId) {
     '<a href="#collection/' + esc(it.coll_id) + '" style="color:var(--accent);font-weight:600">' + esc(it.coll_name) + "</a>" +
     '<h1 style="margin:6px 0 10px">' + esc(it.name) + "</h1>" +
     '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px;font-size:0.9rem;color:var(--text-muted)">' +
-    '<span>Owned by <a href="#account/' + esc(it.owner) + '" class="mono" style="color:var(--accent)">' + esc(shortHex(it.owner)) + "</a></span>" +
+    '<span>Owned by <a href="' + esc(profileHref(it.owner)) + '" class="mono" style="color:var(--accent)">' + esc(shortHex(it.owner)) + "</a></span>" +
     '<span>Creator <span class="mono">' + esc(shortHex(it.creator)) + "</span></span>" +
     "</div>" +
 
@@ -1945,7 +2008,7 @@ async function renderMint() {
         '<button class="btn-secondary" id="btn-mint-refresh">Refresh mint status</button>' +
         (demo ? '<button class="btn-secondary" id="btn-mint-simulate">Simulate mint complete (demo)</button>' : "") +
         (state.walletAddress
-          ? '<a class="btn-secondary" href="#account/' + esc(state.walletAddress) + '">View wallet holdings</a>'
+          ? '<a class="btn-secondary" href="' + esc(profileHref(state.walletAddress)) + '">View wallet holdings</a>'
           : "") +
         "</div>" +
         '<p id="mint-watch-status" class="mint-progress-label" role="status"></p>';
@@ -2063,104 +2126,187 @@ async function renderCreate() {
   };
 }
 
-async function renderAccount(addr) {
-  setActiveNav("");
+function profileLookupHtml() {
+  return (
+    '<div class="panel profile-lookup"><h3>View any BBC address</h3>' +
+    '<p style="margin-top:0;color:var(--text-muted)">Browse a wallet collection read-only. Paste a <span class="mono">bbc1...</span> address' +
+    (state.health && state.health.mode === "demo" ? " or a 64-character demo hex identity" : "") +
+    ".</p>" +
+    '<div class="field"><label>BBC address</label>' +
+      '<input id="profile-lookup-input" class="mono" placeholder="' +
+      (state.health && state.health.mode === "demo" ? "bbc1q... or 64-hex demo address" : "bbc1q...") +
+      '" /></div>' +
+    '<div style="margin-top:12px"><button class="btn-primary" id="profile-lookup-btn">View collection</button></div>' +
+    '<p id="profile-lookup-status" class="wallet-status" role="status"></p></div>'
+  );
+}
+
+function bindProfileLookup(root) {
+  const btn = root.querySelector("#profile-lookup-btn");
+  const input = root.querySelector("#profile-lookup-input");
+  const status = root.querySelector("#profile-lookup-status");
+  if (!btn || !input) return;
+  const go = () => {
+    const val = input.value.trim();
+    if (!isProfileLookupAddress(val)) {
+      if (status) {
+        status.textContent =
+          state.health && state.health.mode === "demo"
+            ? "Enter a valid bbc1... address or 64-character demo hex identity."
+            : "Enter a valid bbc1... address.";
+        status.className = "wallet-status error";
+      }
+      return;
+    }
+    location.hash = profileHref(val);
+  };
+  btn.onclick = go;
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") go();
+  });
+}
+
+function renderProfileDisconnected() {
+  setActiveNav("profile");
   const app = document.getElementById("app");
-  app.innerHTML = '<div class="loading-box">Loading account...</div>';
-  const data = await apiGet("/api/v1/account/" + encodeURIComponent(addr));
-  const itemOffers = data.active_offers || [];
-  const collOffers = data.active_collection_offers || [];
   app.innerHTML =
-    '<div class="section-head"><h2>Account <span class="mono">' + esc(shortHex(data.address)) + '</span></h2>' +
-    '<div class="offer-actions">' +
-    '<button class="btn-primary" id="btn-withdraw">Withdraw Market BBC</button>' +
-    '<button class="btn-secondary" id="btn-withdraw-offers">Withdraw Collection-Offer BBC</button>' +
-    "</div></div>" +
-    '<div class="panel"><h3>Withdrawable BBC</h3>' +
-    '<div class="kv-row"><span>nft-market pending</span><span>' + esc(data.pending_market_bbc || "0") + " BBC</span></div>" +
-    '<div class="kv-row"><span>collection-offers pending</span><span>' + esc(data.pending_offers_bbc || "0") + " BBC</span></div>" +
-    "</div>" +
-    "<h3>Owned Items (" + data.owned_items.length + ")</h3>" +
-    '<div class="card-grid">' +
-    (data.owned_items.length
-      ? data.owned_items.map((it) =>
-          renderNftCard({
-            coll_id: it.coll_id,
-            coll_name: it.coll_name,
-            item_id: it.item_id,
-            item_name: it.name,
-            art_seed: it.art_seed,
-            image_url: it.image_url,
-            price_bbc: it.listing ? it.listing.price_bbc : "Owned",
-          })
-        ).join("")
-      : '<div class="loading-box">No items owned by this address.</div>') +
-    "</div>" +
-    '<div class="panel"><h3>Your Individual Offers (' + itemOffers.length + ")</h3>" +
-    (itemOffers.length
-      ? '<table><thead><tr><th>Item</th><th>Amount</th><th>Expires</th><th></th></tr></thead><tbody>' +
-        itemOffers
-          .map(
-            (o) =>
-              '<tr class="clickable" data-href="#item/' +
-              esc(o.coll_id) +
-              "/" +
-              esc(o.item_id) +
-              '"><td>#' +
-              esc(o.item_id) +
-              "</td><td>" +
-              esc(o.amount_bbc) +
-              " BBC</td><td>#" +
-              esc(o.expires_at) +
-              '</td><td><button class="btn-secondary btn-cancel-offer" data-id="' +
-              esc(o.id) +
-              '">Cancel</button></td></tr>'
-          )
-          .join("") +
-        "</tbody></table>"
-      : '<div style="color:var(--text-muted)">No active individual offers.</div>') +
-    "</div>" +
-    '<div class="panel"><h3>Your Collection Offers (' + collOffers.length + ")</h3>" +
-    (collOffers.length
-      ? '<table><thead><tr><th>Collection</th><th>Per item</th><th>Remaining</th><th></th></tr></thead><tbody>' +
-        collOffers
-          .map(
-            (o) =>
-              '<tr class="clickable" data-href="#collection/' +
-              esc(o.coll_id) +
-              '"><td>' +
-              esc(o.coll_name) +
-              "</td><td>" +
-              esc(o.price_bbc) +
-              " BBC</td><td>" +
-              esc(o.remaining) +
-              " / " +
-              esc(o.quantity) +
-              '</td><td><button class="btn-secondary btn-cancel-coll-offer" data-id="' +
-              esc(o.id) +
-              '">Cancel</button></td></tr>'
-          )
-          .join("") +
-        "</tbody></table>"
-      : '<div style="color:var(--text-muted)">No active collection offers.</div>') +
-    "</div>";
-  bindCardClicks(app);
-  document.getElementById("btn-withdraw").onclick = async () => {
-    const enc = await apiPost("/api/v1/tx/encode/withdraw", {});
-    showTxPayloadModal("Withdraw Pending BBC Proceeds", enc);
-  };
-  document.getElementById("btn-withdraw-offers").onclick = async () => {
-    const enc = await apiPost("/api/v1/tx/encode/withdraw-offers", {});
-    showTxPayloadModal("Withdraw Collection-Offer BBC", enc);
-  };
-  document.querySelectorAll(".btn-cancel-offer").forEach((btn) => {
+    '<div class="profile-hero"><h1>Your Profile</h1>' +
+    "<p style=\"color:var(--text-muted);margin:0 0 16px\">Connect Blazar Wallet to load your collection, listings, offers, and withdrawable BBC. You can also look up any public address without connecting.</p>" +
+    '<div class="hero-actions"><button class="btn-primary" id="profile-connect-btn">Connect Wallet</button></div></div>' +
+    profileLookupHtml();
+  const connectBtn = document.getElementById("profile-connect-btn");
+  if (connectBtn) connectBtn.onclick = openWalletModal;
+  bindProfileLookup(app);
+}
+
+function profileCardHtml(it) {
+  const listing = it.listing;
+  const auction = it.auction;
+  const topOffer = it.top_offer;
+  const bestColl = it.best_collection_offer;
+  let badge = '<span class="badge-overlay">Owned</span>';
+  let priceLabel = "Owned";
+  if (listing) {
+    badge = '<span class="badge-overlay">' + esc(listing.price_bbc) + " BBC</span>";
+    priceLabel = listing.price_bbc + " BBC";
+  } else if (auction) {
+    badge = '<span class="badge-overlay auction">Auction</span>';
+    priceLabel = (Number(auction.highest_bid_base || 0) > 0 ? auction.highest_bid_bbc : auction.reserve_bbc) + " BBC";
+  }
+  let offerBadge = "";
+  let offerNote = "";
+  if (topOffer) {
+    offerBadge = '<span class="badge-overlay offer">Offer ' + esc(topOffer.amount_bbc) + "</span>";
+    offerNote = "Top offer " + topOffer.amount_bbc + " BBC";
+  } else if (bestColl) {
+    offerBadge = '<span class="badge-overlay offer">Coll. ' + esc(bestColl.price_bbc) + "</span>";
+    offerNote = "Best collection offer " + bestColl.price_bbc + " BBC";
+  }
+  return (
+    '<div class="nft-card" data-href="#item/' + esc(it.coll_id) + "/" + esc(it.item_id) + '">' +
+    '<div class="nft-art">' + badge + offerBadge + artImgTag(it, it.name) + "</div>" +
+    '<div class="nft-body">' +
+    '<div class="nft-coll">' + esc(it.coll_name) + "</div>" +
+    '<div class="nft-title">' + esc(it.name) + " · #" + esc(it.item_id) + "</div>" +
+    (offerNote ? '<div class="profile-offer-note">' + esc(offerNote) + "</div>" : "") +
+    '<div class="nft-meta"><span class="price-tag">' + esc(priceLabel) + '</span><span style="color:var(--accent);font-weight:600">View</span></div>' +
+    "</div></div>"
+  );
+}
+
+function sortProfileItems(items) {
+  const list = items.slice();
+  const sort = state.profileSort;
+  list.sort((a, b) => {
+    if (sort === "name") return String(a.name || "").localeCompare(String(b.name || ""));
+    if (sort === "id") return Number(a.item_id) - Number(b.item_id);
+    if (sort === "price") {
+      const pa = a.listing ? Number(a.listing.price_base || 0) : 0;
+      const pb = b.listing ? Number(b.listing.price_base || 0) : 0;
+      return pb - pa;
+    }
+    return Number(b.minted_height || 0) - Number(a.minted_height || 0);
+  });
+  return list;
+}
+
+function filterProfileItems(items) {
+  const q = String(state.profileSearch || "").toLowerCase();
+  const coll = state.profileCollection;
+  return items.filter((it) => {
+    if (coll && it.coll_id !== coll) return false;
+    if (!q) return true;
+    return (
+      String(it.name || "").toLowerCase().includes(q) ||
+      String(it.coll_name || "").toLowerCase().includes(q) ||
+      String(it.item_id).includes(q)
+    );
+  });
+}
+
+function bindProfileActions(root, data, own) {
+  bindCardClicks(root);
+  root.querySelectorAll("[data-profile-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      state.profileTab = btn.dataset.profileTab;
+      renderProfileView(data);
+    };
+  });
+  root.querySelectorAll("[data-profile-coll]").forEach((btn) => {
+    btn.onclick = () => {
+      state.profileCollection = btn.dataset.profileColl || "";
+      renderProfileView(data);
+    };
+  });
+  const search = root.querySelector("#profile-search");
+  if (search) {
+    search.oninput = () => {
+      state.profileSearch = search.value.trim();
+      renderProfileView(data);
+      const again = document.getElementById("profile-search");
+      if (again) {
+        again.focus();
+        again.setSelectionRange(again.value.length, again.value.length);
+      }
+    };
+  }
+  const sort = root.querySelector("#profile-sort");
+  if (sort) {
+    sort.onchange = () => {
+      state.profileSort = sort.value;
+      renderProfileView(data);
+    };
+  }
+  const copyBtn = root.querySelector("#profile-copy-btn");
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      try {
+        await copyText(data.address);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+        }, 1200);
+      } catch (e) {
+        copyBtn.textContent = "Copy failed";
+      }
+    };
+  }
+  if (!own) return;
+  root.querySelectorAll(".btn-cancel-listing").forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      const enc = await apiPost("/api/v1/tx/encode/cancel-listing", { id: Number(btn.dataset.id) });
+      showTxPayloadModal("Cancel Listing #" + btn.dataset.id, enc);
+    };
+  });
+  root.querySelectorAll(".btn-cancel-offer").forEach((btn) => {
     btn.onclick = async (ev) => {
       ev.stopPropagation();
       const enc = await apiPost("/api/v1/tx/encode/cancel-offer", { id: Number(btn.dataset.id) });
       showTxPayloadModal("Cancel Offer #" + btn.dataset.id, enc);
     };
   });
-  document.querySelectorAll(".btn-cancel-coll-offer").forEach((btn) => {
+  root.querySelectorAll(".btn-cancel-coll-offer").forEach((btn) => {
     btn.onclick = async (ev) => {
       ev.stopPropagation();
       const enc = await apiPost("/api/v1/tx/encode/cancel-collection-offer", {
@@ -2169,6 +2315,311 @@ async function renderAccount(addr) {
       showTxPayloadModal("Cancel Collection Offer #" + btn.dataset.id, enc);
     };
   });
+  const wMarket = root.querySelector("#btn-withdraw");
+  if (wMarket) {
+    wMarket.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/withdraw", {});
+      showTxPayloadModal("Withdraw Pending BBC Proceeds", enc);
+    };
+  }
+  const wOffers = root.querySelector("#btn-withdraw-offers");
+  if (wOffers) {
+    wOffers.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/withdraw-offers", {});
+      showTxPayloadModal("Withdraw Collection-Offer BBC", enc);
+    };
+  }
+}
+
+function renderProfileView(data) {
+  setActiveNav("profile");
+  const app = document.getElementById("app");
+  const own = walletOwns(data.address);
+  const summary = data.summary || {};
+  const tab = state.profileTab || "collected";
+  const collections = data.collections || [];
+  const collected = sortProfileItems(filterProfileItems(data.owned_items || []));
+  const listings = data.active_listings || [];
+  const offersMade = data.offers_made || [];
+  const collMade = data.collection_offers_made || [];
+  const offersRecv = data.offers_received || [];
+  const collRecv = data.collection_offers_received || [];
+  const tabs = [
+    ["collected", "Collected (" + (data.owned_items || []).length + ")"],
+    ["listed", "Listed (" + listings.length + ")"],
+    ["offers-made", "Offers Made (" + (offersMade.length + collMade.length) + ")"],
+    ["offers-received", "Offers Received (" + (offersRecv.length + collRecv.length) + ")"],
+  ];
+  if (own) tabs.push(["withdrawals", "Withdrawals"]);
+
+  let body = "";
+  if (tab === "collected") {
+    body =
+      '<div class="profile-pills">' +
+      '<button data-profile-coll="" class="' + (!state.profileCollection ? "active" : "") + '">All collections</button>' +
+      collections
+        .map(
+          (c) =>
+            '<button data-profile-coll="' +
+            esc(c.id) +
+            '" class="' +
+            (state.profileCollection === c.id ? "active" : "") +
+            '">' +
+            esc(c.name) +
+            " (" +
+            esc(c.items_count) +
+            ")</button>"
+        )
+        .join("") +
+      "</div>" +
+      '<div class="profile-toolbar">' +
+      '<input id="profile-search" type="search" placeholder="Search name, collection, or token #" value="' +
+      esc(state.profileSearch) +
+      '" />' +
+      '<select id="profile-sort">' +
+      '<option value="recent"' + (state.profileSort === "recent" ? " selected" : "") + ">Recently acquired</option>" +
+      '<option value="name"' + (state.profileSort === "name" ? " selected" : "") + ">Name</option>" +
+      '<option value="id"' + (state.profileSort === "id" ? " selected" : "") + ">Token number</option>" +
+      '<option value="price"' + (state.profileSort === "price" ? " selected" : "") + ">Listing price</option>" +
+      "</select></div>" +
+      '<div class="card-grid">' +
+      (collected.length
+        ? collected.map(profileCardHtml).join("")
+        : '<div class="loading-box">No NFTs match this filter.</div>') +
+      "</div>";
+  } else if (tab === "listed") {
+    body = listings.length
+      ? '<div class="table-wrap"><table><thead><tr><th>Item</th><th>Price</th><th>Status</th><th></th></tr></thead><tbody>' +
+        listings
+          .map(
+            (l) =>
+              '<tr class="clickable" data-href="#item/' +
+              esc(l.coll_id) +
+              "/" +
+              esc(l.item_id) +
+              '"><td>' +
+              esc(l.item_name) +
+              " · " +
+              esc(l.coll_name) +
+              "</td><td>" +
+              esc(l.price_bbc) +
+              " BBC</td><td>" +
+              esc(l.status) +
+              "</td><td>" +
+              (own
+                ? '<button class="btn-secondary btn-cancel-listing" data-id="' + esc(l.id) + '">Cancel Listing</button>'
+                : "") +
+              "</td></tr>"
+          )
+          .join("") +
+        "</tbody></table></div>"
+      : '<div class="loading-box">No active listings for this address.</div>';
+  } else if (tab === "offers-made") {
+    body =
+      '<div class="panel"><h3>Individual offers</h3>' +
+      (offersMade.length
+        ? '<table><thead><tr><th>Item</th><th>Amount</th><th>Expires</th><th></th></tr></thead><tbody>' +
+          offersMade
+            .map(
+              (o) =>
+                '<tr class="clickable" data-href="#item/' +
+                esc(o.coll_id) +
+                "/" +
+                esc(o.item_id) +
+                '"><td>' +
+                esc(o.item_name || "#" + o.item_id) +
+                " · " +
+                esc(o.coll_name || "") +
+                "</td><td>" +
+                esc(o.amount_bbc) +
+                " BBC</td><td>#" +
+                esc(o.expires_at) +
+                "</td><td>" +
+                (own
+                  ? '<button class="btn-secondary btn-cancel-offer" data-id="' + esc(o.id) + '">Cancel Offer</button>'
+                  : "") +
+                "</td></tr>"
+            )
+            .join("") +
+          "</tbody></table>"
+        : '<div style="color:var(--text-muted)">No active individual offers.</div>') +
+      "</div>" +
+      '<div class="panel"><h3>Collection offers</h3>' +
+      (collMade.length
+        ? '<table><thead><tr><th>Collection</th><th>Per item</th><th>Remaining</th><th></th></tr></thead><tbody>' +
+          collMade
+            .map(
+              (o) =>
+                '<tr class="clickable" data-href="#collection/' +
+                esc(o.coll_id) +
+                '"><td>' +
+                esc(o.coll_name) +
+                "</td><td>" +
+                esc(o.price_bbc) +
+                " BBC</td><td>" +
+                esc(o.remaining) +
+                " / " +
+                esc(o.quantity) +
+                "</td><td>" +
+                (own
+                  ? '<button class="btn-secondary btn-cancel-coll-offer" data-id="' +
+                    esc(o.id) +
+                    '">Cancel Offer</button>'
+                  : "") +
+                "</td></tr>"
+            )
+            .join("") +
+          "</tbody></table>"
+        : '<div style="color:var(--text-muted)">No active collection offers.</div>') +
+      "</div>";
+  } else if (tab === "offers-received") {
+    body =
+      '<div class="panel"><h3>Offers on owned NFTs</h3>' +
+      (offersRecv.length
+        ? '<table><thead><tr><th>Item</th><th>Buyer</th><th>Amount</th><th></th></tr></thead><tbody>' +
+          offersRecv
+            .map(
+              (o) =>
+                '<tr class="clickable" data-href="#item/' +
+                esc(o.coll_id) +
+                "/" +
+                esc(o.item_id) +
+                '"><td>' +
+                esc(o.item_name || "#" + o.item_id) +
+                " · " +
+                esc(o.coll_name || "") +
+                '</td><td class="mono">' +
+                esc(shortHex(o.buyer)) +
+                "</td><td>" +
+                esc(o.amount_bbc) +
+                ' BBC</td><td><a class="btn-secondary" href="#item/' +
+                esc(o.coll_id) +
+                "/" +
+                esc(o.item_id) +
+                '">View / Accept</a></td></tr>'
+            )
+            .join("") +
+          "</tbody></table>"
+        : '<div style="color:var(--text-muted)">No individual offers on NFTs owned by this address.</div>') +
+      "</div>" +
+      '<div class="panel"><h3>Collection offers for collections held</h3>' +
+      (collRecv.length
+        ? '<table><thead><tr><th>Collection</th><th>Buyer</th><th>Per item</th><th></th></tr></thead><tbody>' +
+          collRecv
+            .map(
+              (o) =>
+                '<tr class="clickable" data-href="#collection/' +
+                esc(o.coll_id) +
+                '"><td>' +
+                esc(o.coll_name) +
+                '</td><td class="mono">' +
+                esc(shortHex(o.buyer)) +
+                "</td><td>" +
+                esc(o.price_bbc) +
+                ' BBC</td><td><a class="btn-secondary" href="#collection/' +
+                esc(o.coll_id) +
+                '">View collection</a></td></tr>'
+            )
+            .join("") +
+          "</tbody></table>"
+        : '<div style="color:var(--text-muted)">No collection offers apply to collections held by this address.</div>') +
+      "</div>";
+  } else if (tab === "withdrawals" && own) {
+    const marketPending = data.pending_market_bbc || "0";
+    const offersPending = data.pending_offers_bbc || "0";
+    body =
+      '<div class="panel"><h3>Withdrawable BBC</h3>' +
+      '<div class="kv-row"><span>nft-market pending</span><span>' +
+      esc(marketPending) +
+      " BBC</span></div>" +
+      '<div class="kv-row"><span>nft-collection-offers pending</span><span>' +
+      esc(offersPending) +
+      " BBC</span></div>" +
+      '<div class="offer-actions" style="margin-top:14px">' +
+      (Number(data.pending_market_base || 0) > 0
+        ? '<button class="btn-primary" id="btn-withdraw">Withdraw Market BBC</button>'
+        : '<button class="btn-secondary" disabled>No market balance</button>') +
+      (Number(data.pending_offers_base || 0) > 0
+        ? '<button class="btn-primary" id="btn-withdraw-offers">Withdraw Collection-Offer BBC</button>'
+        : '<button class="btn-secondary" disabled>No collection-offer balance</button>') +
+      "</div></div>";
+  }
+
+  app.innerHTML =
+    '<div class="profile-hero"><h1>' +
+    (own ? "Your Profile" : "Collector Profile") +
+    "</h1>" +
+    '<div class="profile-addr-row"><span class="mono">' +
+    esc(data.address) +
+    '</span><button class="btn-secondary" id="profile-copy-btn">Copy</button>' +
+    '<a class="btn-secondary" href="' +
+    esc(explorerAddressUrl(data.address)) +
+    '" target="_blank" rel="noopener noreferrer">Explorer</a>' +
+    (own ? '<span class="pill ok">Connected wallet</span>' : '<span class="pill">Read-only</span>') +
+    "</div>" +
+    '<div class="profile-stats">' +
+    '<div class="stat-box"><div class="label">NFTs owned</div><div class="val">' + esc(summary.nfts_owned ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Collections</div><div class="val">' + esc(summary.collections_held ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Active listings</div><div class="val">' + esc(summary.active_listings ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Offers received</div><div class="val">' + esc(summary.offers_received ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Offers made</div><div class="val">' + esc(summary.offers_made ?? 0) + "</div></div>" +
+    "</div></div>" +
+    '<div class="profile-tabs">' +
+    tabs
+      .map(
+        ([key, label]) =>
+          '<button data-profile-tab="' +
+          key +
+          '" class="' +
+          (tab === key ? "active" : "") +
+          '">' +
+          esc(label) +
+          "</button>"
+      )
+      .join("") +
+    "</div>" +
+    body +
+    '<div style="margin-top:28px">' +
+    profileLookupHtml() +
+    "</div>";
+  bindProfileLookup(app);
+  bindProfileActions(app, data, own);
+}
+
+async function renderProfile(addr) {
+  setActiveNav("profile");
+  const app = document.getElementById("app");
+  let address = String(addr || "").trim();
+  if (!address && state.walletAddress) {
+    address = state.walletAddress;
+    const next = profileHref(address);
+    if (location.hash !== next) history.replaceState(null, "", next);
+  }
+  if (!address) {
+    renderProfileDisconnected();
+    return;
+  }
+  if (!isProfileLookupAddress(address)) {
+    app.innerHTML =
+      '<div class="panel"><h3>Invalid address</h3><p>Enter a valid <span class="mono">bbc1...</span> address.</p></div>' +
+      profileLookupHtml();
+    bindProfileLookup(app);
+    return;
+  }
+  if (state.profileAddress !== address) {
+    state.profileAddress = address;
+    state.profileCollection = "";
+    state.profileSearch = "";
+    state.profileTab = "collected";
+  }
+  app.innerHTML = '<div class="loading-box">Loading profile...</div>';
+  const data = await apiGet("/api/v1/profile/" + encodeURIComponent(address));
+  if (state.profileTab === "withdrawals" && !walletOwns(data.address)) state.profileTab = "collected";
+  renderProfileView(data);
+}
+
+async function renderAccount(addr) {
+  await renderProfile(addr);
 }
 
 async function renderAgents() {
@@ -2221,8 +2672,8 @@ async function route() {
     } else if (hash.startsWith("#item/")) {
       const parts = hash.slice("#item/".length).split("/");
       await renderItem(decodeURIComponent(parts[0] || ""), decodeURIComponent(parts[1] || "0"));
-    } else if (hash.startsWith("#account/")) {
-      await renderAccount(decodeURIComponent(hash.slice("#account/".length)));
+    } else if (parseProfileRoute(hash).match) {
+      await renderProfile(parseProfileRoute(hash).address);
     } else if (hash === "#auctions") {
       await renderAuctions();
     } else if (hash === "#activity") {

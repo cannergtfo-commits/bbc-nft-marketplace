@@ -471,3 +471,46 @@ button.ext-unavailable { color: var(--text-muted); border-style: dashed; }
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--bg-soft); color: var(--text);
 }
+
+.profile-hero {
+  background: linear-gradient(135deg, var(--accent-soft), var(--bg-soft));
+  border: 1px solid var(--border); border-radius: 16px;
+  padding: 24px; margin-bottom: 22px;
+}
+.profile-hero h1 { margin: 0 0 8px; font-size: 1.7rem; }
+.profile-addr-row {
+  display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 16px;
+}
+.profile-addr-row .mono { font-size: 0.92rem; }
+.profile-stats {
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px;
+}
+@media (max-width: 900px) { .profile-stats { grid-template-columns: repeat(2, 1fr); } }
+.profile-tabs {
+  display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 18px;
+}
+.profile-tabs button {
+  border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--text-muted); font-weight: 600; padding: 8px 14px; cursor: pointer;
+  white-space: nowrap;
+}
+.profile-tabs button.active, .profile-tabs button:hover {
+  color: var(--text); border-color: var(--accent); background: var(--accent-soft);
+}
+.profile-toolbar {
+  display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 16px;
+}
+.profile-toolbar input, .profile-toolbar select {
+  padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--bg-soft); color: var(--text);
+}
+.profile-toolbar input { min-width: min(100%, 280px); flex: 1; }
+.profile-pills { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 16px; }
+.profile-pills button {
+  border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card);
+  color: var(--text); padding: 6px 12px; cursor: pointer; font-size: 0.84rem;
+}
+.profile-pills button.active { border-color: var(--accent); background: var(--accent-soft); }
+.profile-lookup { max-width: 560px; }
+.profile-offer-note { font-size: 0.78rem; color: var(--text-muted); }
+.badge-overlay.offer { left: auto; right: 10px; background: var(--success); }

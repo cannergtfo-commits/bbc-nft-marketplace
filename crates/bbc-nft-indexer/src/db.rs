@@ -4,6 +4,7 @@ use crate::codec::{CollectionOfferEvent, MarketEvent, MintEvent, ONE_BBC, format
 use crate::ipfs::media_proxy_url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub type SharedDb = Arc<Mutex<Db>>;
@@ -225,6 +226,81 @@ pub struct AccountDto {
     pub activity: Vec<ActivityDto>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileCollectionDto {
+    pub id: String,
+    pub name: String,
+    pub items_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileItemDto {
+    #[serde(flatten)]
+    pub item: ItemDto,
+    pub top_offer: Option<OfferDto>,
+    pub best_collection_offer: Option<CollectionOfferDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileOfferDto {
+    #[serde(flatten)]
+    pub offer: OfferDto,
+    pub coll_name: String,
+    pub item_name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileSummaryDto {
+    pub nfts_owned: i64,
+    pub collections_held: i64,
+    pub active_listings: i64,
+    pub offers_received: i64,
+    pub offers_made: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileDto {
+    pub address: String,
+    pub summary: ProfileSummaryDto,
+    pub collections: Vec<ProfileCollectionDto>,
+    pub owned_items: Vec<ProfileItemDto>,
+    pub active_listings: Vec<ListingDto>,
+    pub offers_made: Vec<ProfileOfferDto>,
+    pub collection_offers_made: Vec<CollectionOfferDto>,
+    pub offers_received: Vec<ProfileOfferDto>,
+    pub collection_offers_received: Vec<CollectionOfferDto>,
+    pub pending_market_base: String,
+    pub pending_market_bbc: String,
+    pub pending_offers_base: String,
+    pub pending_offers_bbc: String,
+}
+
+impl ProfileDto {
+    pub fn empty(addr: &str) -> Self {
+        Self {
+            address: addr.to_string(),
+            summary: ProfileSummaryDto {
+                nfts_owned: 0,
+                collections_held: 0,
+                active_listings: 0,
+                offers_received: 0,
+                offers_made: 0,
+            },
+            collections: Vec::new(),
+            owned_items: Vec::new(),
+            active_listings: Vec::new(),
+            offers_made: Vec::new(),
+            collection_offers_made: Vec::new(),
+            offers_received: Vec::new(),
+            collection_offers_received: Vec::new(),
+            pending_market_base: "0".to_string(),
+            pending_market_bbc: format_bbc(0),
+            pending_offers_base: "0".to_string(),
+            pending_offers_bbc: format_bbc(0),
+        }
+    }
+}
+
 /// Default row cap for list endpoints (L-5).
 pub const DEFAULT_LIST_LIMIT: i64 = 100;
 /// Hard maximum row cap for list endpoints (L-5).
@@ -424,6 +500,9 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_activity_height ON activity(block_height DESC);
             CREATE INDEX IF NOT EXISTS idx_collection_offers_coll ON collection_offers(coll_id, status);
             CREATE INDEX IF NOT EXISTS idx_offers_item ON offers(coll_id, item_id, status);
+            CREATE INDEX IF NOT EXISTS idx_listings_seller ON listings(seller, status);
+            CREATE INDEX IF NOT EXISTS idx_offers_buyer ON offers(buyer, status);
+            CREATE INDEX IF NOT EXISTS idx_collection_offers_buyer ON collection_offers(buyer, status);
             ",
         )?;
         // Pre-release databases created before the placeholder columns existed: add them.
@@ -2182,6 +2261,429 @@ impl Db {
         })
     }
 
+    fn item_market_key(coll_id: &str, item_id: u64) -> String {
+        format!("{coll_id}:{}", item_key(item_id))
+    }
+
+    fn map_listing_row(r: &rusqlite::Row<'_>) -> Result<ListingDto, rusqlite::Error> {
+        let price_base: String = r.get(7)?;
+        Ok(ListingDto {
+            id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            coll_id: r.get(1)?,
+            coll_name: r.get(2)?,
+            item_id: parse_item_key(&r.get::<_, String>(3)?),
+            item_name: r.get(4)?,
+            art_seed: r.get(5)?,
+            seller: r.get(6)?,
+            price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+            price_base,
+            status: r.get(8)?,
+            created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+        })
+    }
+
+    fn map_auction_row(r: &rusqlite::Row<'_>, head: u64) -> Result<AuctionDto, rusqlite::Error> {
+        let reserve_base: String = r.get(7)?;
+        let end_height = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+        let highest_bid_base: String = r.get(13)?;
+        Ok(AuctionDto {
+            id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            coll_id: r.get(1)?,
+            coll_name: r.get(2)?,
+            item_id: parse_item_key(&r.get::<_, String>(3)?),
+            item_name: r.get(4)?,
+            art_seed: r.get(5)?,
+            seller: r.get(6)?,
+            reserve_bbc: format_bbc(parse_base_or_zero(&reserve_base)),
+            reserve_base,
+            min_increment_bps: u16::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+            start_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+            end_height,
+            blocks_remaining: end_height.saturating_sub(head),
+            extended_blocks: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+            highest_bidder: r.get(12)?,
+            highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
+            highest_bid_base,
+            status: r.get(14)?,
+        })
+    }
+
+    fn map_offer_row(r: &rusqlite::Row<'_>) -> Result<OfferDto, rusqlite::Error> {
+        let amount_base: String = r.get(4)?;
+        Ok(OfferDto {
+            id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            coll_id: r.get(1)?,
+            item_id: parse_item_key(&r.get::<_, String>(2)?),
+            buyer: r.get(3)?,
+            amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
+            amount_base,
+            expires_at: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+            status: r.get(6)?,
+        })
+    }
+
+    fn map_collection_offer_row(
+        r: &rusqlite::Row<'_>,
+    ) -> Result<CollectionOfferDto, rusqlite::Error> {
+        let price_base: String = r.get(4)?;
+        Ok(CollectionOfferDto {
+            id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            coll_id: r.get(1)?,
+            coll_name: r.get(2)?,
+            buyer: r.get(3)?,
+            price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+            price_base,
+            quantity: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+            remaining: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+            expires_at: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+            status: r.get(8)?,
+            created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn item_dto_with_market(
+        &self,
+        coll_id: String,
+        coll_name: String,
+        item_id: u64,
+        name: String,
+        owner: String,
+        creator: String,
+        supply: String,
+        metadata_hash: String,
+        frozen: bool,
+        royalty_bps: u16,
+        traits_json: String,
+        art_seed: String,
+        minted_height: u64,
+        metadata_uri: String,
+        image_uri: String,
+        listing: Option<ListingDto>,
+        auction: Option<AuctionDto>,
+    ) -> ItemDto {
+        let head = self.indexed_height();
+        let confirmations = head.saturating_sub(minted_height).saturating_add(1);
+        let traits = serde_json::from_str(&traits_json).unwrap_or_else(|_| serde_json::json!([]));
+        let image_url = media_proxy_url(&image_uri).unwrap_or_default();
+        ItemDto {
+            coll_id,
+            coll_name,
+            item_id,
+            name,
+            owner,
+            creator,
+            supply,
+            metadata_hash,
+            frozen,
+            royalty_bps,
+            enforced_royalty_bps: royalty_bps.min(2500),
+            traits,
+            art_seed,
+            minted_height,
+            confirmations,
+            metadata_uri,
+            image_url,
+            listing,
+            auction,
+        }
+    }
+
+    /// Wallet profile: owned NFTs, listings, offers made/received, and pending BBC.
+    /// Uses a constant number of SQL queries (no per-item lookups).
+    pub fn get_profile(
+        &self,
+        addr: &str,
+        coll_filter: Option<&str>,
+    ) -> Result<ProfileDto, rusqlite::Error> {
+        if addr.is_empty() {
+            return Ok(ProfileDto::empty(""));
+        }
+
+        let mut coll_stmt = self.conn.prepare(
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), COUNT(*)
+             FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+             WHERE i.owner = ?1
+             GROUP BY i.coll_id
+             ORDER BY 2 ASC, i.coll_id ASC",
+        )?;
+        let collections: Vec<ProfileCollectionDto> = coll_stmt
+            .query_map(params![addr], |r| {
+                Ok(ProfileCollectionDto {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    items_count: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let nfts_owned: i64 = collections.iter().map(|c| c.items_count).sum();
+        let collections_held = i64::try_from(collections.len()).unwrap_or(i64::MAX);
+
+        let mut item_stmt = self.conn.prepare(
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
+             FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+             WHERE i.owner = ?1 AND (?2 IS NULL OR i.coll_id = ?2)
+             ORDER BY i.minted_height DESC, i.coll_id ASC, length(i.item_id) ASC, i.item_id ASC
+             LIMIT ?3",
+        )?;
+        let item_rows: Vec<_> = item_stmt
+            .query_map(params![addr, coll_filter, MAX_LIST_LIMIT], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    parse_item_key(&r.get::<_, String>(2)?),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                    u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut listing_stmt = self.conn.prepare(
+            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+             FROM listings l
+             LEFT JOIN collections c ON c.id = l.coll_id
+             LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
+             WHERE l.seller = ?1 AND l.status IN ('pending', 'active')
+             ORDER BY l.created_height DESC, l.id DESC LIMIT ?2",
+        )?;
+        let active_listings: Vec<ListingDto> = listing_stmt
+            .query_map(params![addr, MAX_LIST_LIMIT], Self::map_listing_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut listings_by_item: HashMap<String, ListingDto> = HashMap::new();
+        for listing in &active_listings {
+            listings_by_item
+                .entry(Self::item_market_key(&listing.coll_id, listing.item_id))
+                .or_insert_with(|| listing.clone());
+        }
+
+        let head = self.indexed_height();
+        let mut auction_stmt = self.conn.prepare(
+            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+             FROM auctions a
+             LEFT JOIN collections c ON c.id = a.coll_id
+             LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
+             WHERE i.owner = ?1 AND a.status IN ('pending', 'active')
+             ORDER BY a.id DESC",
+        )?;
+        let auction_rows: Vec<AuctionDto> = auction_stmt
+            .query_map(params![addr], |r| Self::map_auction_row(r, head))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut auctions_by_item: HashMap<String, AuctionDto> = HashMap::new();
+        for auction in auction_rows {
+            auctions_by_item
+                .entry(Self::item_market_key(&auction.coll_id, auction.item_id))
+                .or_insert(auction);
+        }
+
+        let mut owned_offer_stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, o.item_id, o.buyer, o.amount_base, o.expires_at, o.status,
+                    COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)),
+                    COALESCE(i.name, 'Item #' || o.item_id)
+             FROM offers o
+             INNER JOIN items i ON i.coll_id = o.coll_id AND i.item_id = o.item_id
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE i.owner = ?1 AND o.status = 'active'
+             ORDER BY o.id DESC",
+        )?;
+        let owned_item_offers: Vec<ProfileOfferDto> = owned_offer_stmt
+            .query_map(params![addr], |r| {
+                Ok(ProfileOfferDto {
+                    offer: Self::map_offer_row(r)?,
+                    coll_name: r.get(7)?,
+                    item_name: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut top_offer_by_item: HashMap<String, OfferDto> = HashMap::new();
+        let mut offers_received = Vec::new();
+        for row in owned_item_offers {
+            if row.offer.buyer != addr {
+                offers_received.push(row.clone());
+            }
+            let key = Self::item_market_key(&row.offer.coll_id, row.offer.item_id);
+            match top_offer_by_item.get(&key) {
+                Some(existing)
+                    if parse_base_or_zero(&existing.amount_base)
+                        >= parse_base_or_zero(&row.offer.amount_base) => {}
+                _ => {
+                    top_offer_by_item.insert(key, row.offer);
+                }
+            }
+        }
+        offers_received.sort_by(|a, b| {
+            parse_base_or_zero(&b.offer.amount_base)
+                .cmp(&parse_base_or_zero(&a.offer.amount_base))
+                .then(b.offer.id.cmp(&a.offer.id))
+        });
+        offers_received.truncate(usize::try_from(MAX_LIST_LIMIT).unwrap_or(500));
+
+        let mut made_offer_stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, o.item_id, o.buyer, o.amount_base, o.expires_at, o.status,
+                    COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)),
+                    COALESCE(i.name, 'Item #' || o.item_id)
+             FROM offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             LEFT JOIN items i ON i.coll_id = o.coll_id AND i.item_id = o.item_id
+             WHERE o.buyer = ?1 AND o.status = 'active'
+             ORDER BY o.id DESC LIMIT ?2",
+        )?;
+        let offers_made: Vec<ProfileOfferDto> = made_offer_stmt
+            .query_map(params![addr, MAX_LIST_LIMIT], |r| {
+                Ok(ProfileOfferDto {
+                    offer: Self::map_offer_row(r)?,
+                    coll_name: r.get(7)?,
+                    item_name: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut coll_made_stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
+             FROM collection_offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE o.buyer = ?1 AND o.status = 'active' AND o.remaining > 0
+             ORDER BY o.id DESC LIMIT ?2",
+        )?;
+        let collection_offers_made: Vec<CollectionOfferDto> = coll_made_stmt
+            .query_map(
+                params![addr, MAX_LIST_LIMIT],
+                Self::map_collection_offer_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut coll_recv_stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
+             FROM collection_offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE o.status = 'active' AND o.remaining > 0
+               AND o.buyer != ?1
+               AND o.coll_id IN (SELECT DISTINCT coll_id FROM items WHERE owner = ?1)
+             ORDER BY o.id DESC LIMIT ?2",
+        )?;
+        let mut collection_offers_received: Vec<CollectionOfferDto> = coll_recv_stmt
+            .query_map(
+                params![addr, MAX_LIST_LIMIT],
+                Self::map_collection_offer_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        collection_offers_received.sort_by(|a, b| {
+            parse_base_or_zero(&b.price_base)
+                .cmp(&parse_base_or_zero(&a.price_base))
+                .then(b.id.cmp(&a.id))
+        });
+
+        let mut best_coll_offer: HashMap<String, CollectionOfferDto> = HashMap::new();
+        let mut best_stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
+             FROM collection_offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE o.status = 'active' AND o.remaining > 0
+               AND o.coll_id IN (SELECT DISTINCT coll_id FROM items WHERE owner = ?1)",
+        )?;
+        let best_rows: Vec<CollectionOfferDto> = best_stmt
+            .query_map(params![addr], Self::map_collection_offer_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for offer in best_rows {
+            match best_coll_offer.get(&offer.coll_id) {
+                Some(existing)
+                    if parse_base_or_zero(&existing.price_base)
+                        >= parse_base_or_zero(&offer.price_base) => {}
+                _ => {
+                    best_coll_offer.insert(offer.coll_id.clone(), offer);
+                }
+            }
+        }
+
+        let mut owned_items = Vec::with_capacity(item_rows.len());
+        for (
+            cid,
+            cname,
+            iid,
+            name,
+            owner,
+            creator,
+            supply,
+            mhash,
+            frozen,
+            roy,
+            tjson,
+            seed,
+            mh,
+            muri,
+            iuri,
+        ) in item_rows
+        {
+            let key = Self::item_market_key(&cid, iid);
+            let listing = listings_by_item.get(&key).cloned();
+            let auction = auctions_by_item.get(&key).cloned();
+            let item = self.item_dto_with_market(
+                cid.clone(),
+                cname,
+                iid,
+                name,
+                owner,
+                creator,
+                supply,
+                mhash,
+                frozen,
+                roy,
+                tjson,
+                seed,
+                mh,
+                muri,
+                iuri,
+                listing,
+                auction,
+            );
+            owned_items.push(ProfileItemDto {
+                top_offer: top_offer_by_item.get(&key).cloned(),
+                best_collection_offer: best_coll_offer.get(&cid).cloned(),
+                item,
+            });
+        }
+
+        let pending_market = self.pending_of("market", addr)?;
+        let pending_offers = self.pending_of("offers", addr)?;
+        let offers_made_count = i64::try_from(offers_made.len())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::try_from(collection_offers_made.len()).unwrap_or(i64::MAX));
+        let offers_received_count = i64::try_from(offers_received.len())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::try_from(collection_offers_received.len()).unwrap_or(i64::MAX));
+
+        Ok(ProfileDto {
+            address: addr.to_string(),
+            summary: ProfileSummaryDto {
+                nfts_owned,
+                collections_held,
+                active_listings: i64::try_from(active_listings.len()).unwrap_or(i64::MAX),
+                offers_received: offers_received_count,
+                offers_made: offers_made_count,
+            },
+            collections,
+            owned_items,
+            active_listings,
+            offers_made,
+            collection_offers_made,
+            offers_received,
+            collection_offers_received,
+            pending_market_bbc: format_bbc(pending_market),
+            pending_market_base: pending_market.to_string(),
+            pending_offers_bbc: format_bbc(pending_offers),
+            pending_offers_base: pending_offers.to_string(),
+        })
+    }
+
     #[cfg(test)]
     pub fn insert_test_item(
         &self,
@@ -3543,5 +4045,81 @@ mod tests {
             colls.first().map(|x| x.creator.clone()),
             Some(hex::encode([0xcc; 32]))
         );
+    }
+
+    #[test]
+    fn profile_demo_owned_items_listings_and_offers() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let alice = "b100000000000000000000000000000000000000000000000000000000000001";
+        let Ok(profile) = db.get_profile(alice, None) else {
+            return;
+        };
+        assert_eq!(profile.address, alice);
+        assert!(profile.summary.nfts_owned >= 4);
+        assert!(profile.summary.collections_held >= 4);
+        assert!(!profile.owned_items.is_empty());
+        assert!(
+            profile
+                .owned_items
+                .iter()
+                .any(|it| it.item.listing.is_some())
+        );
+        assert!(
+            profile
+                .owned_items
+                .iter()
+                .any(|it| it.top_offer.is_some() || it.best_collection_offer.is_some())
+        );
+        assert!(!profile.active_listings.is_empty());
+        assert!(profile.active_listings.iter().all(|l| l.seller == alice));
+        assert!(!profile.offers_made.is_empty() || !profile.collection_offers_made.is_empty());
+        assert!(!profile.offers_received.is_empty());
+        assert!(
+            profile
+                .offers_received
+                .iter()
+                .all(|o| o.offer.buyer != alice && !o.item_name.is_empty())
+        );
+        assert!(
+            profile
+                .offers_made
+                .iter()
+                .all(|o| !o.item_name.is_empty() && !o.coll_name.is_empty())
+        );
+        assert!(!profile.collection_offers_received.is_empty());
+        assert!(
+            profile
+                .collection_offers_received
+                .iter()
+                .all(|o| o.buyer != alice)
+        );
+        assert_eq!(profile.pending_market_bbc, "2");
+        assert_ne!(profile.pending_offers_base, "0");
+
+        let c1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let Ok(filtered) = db.get_profile(alice, Some(c1)) else {
+            return;
+        };
+        assert!(!filtered.owned_items.is_empty());
+        assert!(filtered.owned_items.iter().all(|it| it.item.coll_id == c1));
+        assert_eq!(filtered.summary.nfts_owned, profile.summary.nfts_owned);
+
+        let unknown = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let Ok(empty) = db.get_profile(unknown, None) else {
+            return;
+        };
+        assert!(empty.owned_items.is_empty());
+        assert!(empty.active_listings.is_empty());
+        assert!(empty.offers_made.is_empty());
+        assert!(empty.offers_received.is_empty());
+        assert!(empty.collection_offers_made.is_empty());
+        assert!(empty.collection_offers_received.is_empty());
+        assert_eq!(empty.summary.nfts_owned, 0);
+
+        let blank = db.get_profile("", None).ok();
+        assert!(blank.as_ref().is_some_and(|p| p.owned_items.is_empty()));
     }
 }

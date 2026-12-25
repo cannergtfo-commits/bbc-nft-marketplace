@@ -69,6 +69,38 @@ pub struct ListQuery {
     pub limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+pub struct ProfileQuery {
+    pub collection: Option<String>,
+}
+
+/// BBC bech32m (`bbc1` / `tbbc1` / `rbbc1`) or a 64-char hex identity used by the indexer.
+pub fn normalize_profile_address(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("tbbc1")
+        .or_else(|| lower.strip_prefix("rbbc1"))
+        .or_else(|| lower.strip_prefix("bbc1"));
+    let Some(rest) = rest else {
+        return Err("malformed address".to_string());
+    };
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    if rest.len() < 6 || rest.len() > 90 {
+        return Err("malformed address".to_string());
+    }
+    if !rest.bytes().all(|b| CHARSET.contains(&b)) {
+        return Err("malformed address".to_string());
+    }
+    Ok(lower)
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -116,6 +148,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/collection-offers/best", get(best_collection_offer))
         .route("/api/v1/activity", get(list_activity))
         .route("/api/v1/account/{addr}", get(get_account))
+        .route("/api/v1/profile", get(get_profile_empty))
+        .route("/api/v1/profile/{address}", get(get_profile))
         .route(
             "/api/v1/tx/encode/create-collection",
             post(tx_create_collection),
@@ -546,6 +580,36 @@ async fn get_account(State(st): State<AppState>, Path(addr): Path<String>) -> Re
     };
     match db.get_account(&addr) {
         Ok(a) => Json(a).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn get_profile_empty() -> Response {
+    Json(crate::db::ProfileDto::empty("")).into_response()
+}
+
+async fn get_profile(
+    State(st): State<AppState>,
+    Path(address): Path<String>,
+    Query(q): Query<ProfileQuery>,
+) -> Response {
+    let addr = match normalize_profile_address(&address) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if addr.is_empty() {
+        return Json(crate::db::ProfileDto::empty("")).into_response();
+    }
+    let coll = q
+        .collection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.get_profile(&addr, coll) {
+        Ok(p) => Json(p).into_response(),
         Err(e) => db_err_resp("api", e),
     }
 }
@@ -1825,6 +1889,208 @@ mod tests {
             assert!(!csp.contains("connect-src *"));
         }
         server.abort();
+    }
+
+    async fn spawn_demo_api() -> Option<(String, tokio::task::JoinHandle<()>)> {
+        let db = Db::open(":memory:").ok()?;
+        db.seed_demo_data().ok()?;
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let addr = listener.local_addr().ok()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Some((format!("http://{addr}"), server))
+    }
+
+    #[tokio::test]
+    async fn profile_api_owned_listings_offers_and_validation() {
+        let Some((base, server)) = spawn_demo_api().await else {
+            return;
+        };
+        let client = reqwest::Client::new();
+        let alice = "b100000000000000000000000000000000000000000000000000000000000001";
+        let c1 = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        let profile = client
+            .get(format!("{base}/api/v1/profile/{alice}"))
+            .send()
+            .await;
+        assert!(profile.is_ok());
+        if let Ok(r) = profile {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(body.get("address").and_then(|v| v.as_str()), Some(alice));
+            let owned = body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!owned.is_empty());
+            assert!(
+                owned
+                    .iter()
+                    .any(|it| it.get("listing").is_some_and(|v| !v.is_null()))
+            );
+            assert!(owned.iter().any(|it| {
+                it.get("top_offer").is_some_and(|v| !v.is_null())
+                    || it
+                        .get("best_collection_offer")
+                        .is_some_and(|v| !v.is_null())
+            }));
+            let listings = body
+                .get("active_listings")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!listings.is_empty());
+            assert!(
+                listings
+                    .iter()
+                    .all(|l| l.get("seller").and_then(|v| v.as_str()) == Some(alice))
+            );
+            let offers_made = body
+                .get("offers_made")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let coll_made = body
+                .get("collection_offers_made")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!offers_made.is_empty() || !coll_made.is_empty());
+            let offers_recv = body
+                .get("offers_received")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!offers_recv.is_empty());
+            assert!(offers_recv.iter().all(|o| {
+                o.get("item_name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            }));
+            let coll_recv = body
+                .get("collection_offers_received")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!coll_recv.is_empty());
+            assert_eq!(
+                body.pointer("/summary/nfts_owned").and_then(|v| v.as_i64()),
+                Some(i64::try_from(owned.len()).unwrap_or(0))
+            );
+        }
+
+        let filtered = client
+            .get(format!("{base}/api/v1/profile/{alice}?collection={c1}"))
+            .send()
+            .await;
+        if let Ok(r) = filtered {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let owned = body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!owned.is_empty());
+            assert!(
+                owned
+                    .iter()
+                    .all(|it| it.get("coll_id").and_then(|v| v.as_str()) == Some(c1))
+            );
+        }
+
+        let unknown = client
+            .get(format!(
+                "{base}/api/v1/profile/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ))
+            .send()
+            .await;
+        if let Ok(r) = unknown {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(
+                body.get("owned_items")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len),
+                Some(0)
+            );
+            assert_eq!(
+                body.get("active_listings")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len),
+                Some(0)
+            );
+        }
+
+        let empty = client.get(format!("{base}/api/v1/profile")).send().await;
+        if let Ok(r) = empty {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(
+                body.get("owned_items")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len),
+                Some(0)
+            );
+        }
+
+        let unknown_bech32 = client
+            .get(format!(
+                "{base}/api/v1/profile/bbc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+            ))
+            .send()
+            .await;
+        if let Ok(r) = unknown_bech32 {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(
+                body.get("owned_items")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::len),
+                Some(0)
+            );
+        }
+
+        for bad in ["not-an-address", "bbc1", "0x1234", "bbc1q!!!"] {
+            let resp = client
+                .get(format!("{base}/api/v1/profile/{bad}"))
+                .send()
+                .await;
+            if let Ok(r) = resp {
+                assert_eq!(r.status(), 400, "expected 400 for {bad}");
+            }
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn profile_address_normalization() {
+        assert_eq!(normalize_profile_address("").ok().as_deref(), Some(""));
+        assert_eq!(
+            normalize_profile_address(
+                "B100000000000000000000000000000000000000000000000000000000000001"
+            )
+            .ok()
+            .as_deref(),
+            Some("b100000000000000000000000000000000000000000000000000000000000001")
+        );
+        assert!(normalize_profile_address("bbc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_ok());
+        assert!(normalize_profile_address("not-an-address").is_err());
+        assert!(normalize_profile_address("bbc1").is_err());
     }
 
     #[test]
