@@ -45,7 +45,7 @@ cargo run --offline --manifest-path tools/nft-gas/Cargo.toml -- \
 cargo run --offline -p bbc-nft-indexer -- --demo --bind 127.0.0.1:8787
 ```
 
-Open `http://127.0.0.1:8787/mint` for the Imperial Tesserae mint page. Demo mode seeds sample mosaics, mint progress (`5 / 333`), and `POST /api/v1/tx/encode/mint`.
+Open `http://127.0.0.1:8787/mint` for the Imperial Tesserae mint page. Demo mode seeds sample mosaics, mint progress (`5 / 333`), and `POST /api/v1/tx/encode/mint`. Use **Preview Reveal Celebration** on the demo mint page to try the interactive gold-leaf reveal without signing.
 
 
 ## Running the live indexer
@@ -59,7 +59,8 @@ cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bb
 - `--contract` / `BBC_MARKET_CONTRACT` and `--mint-contract` / `BBC_MINT_CONTRACT` take each contract's **bech32m address** (`bbc1q...` on mainnet, `tbbc1...` / `rbbc1...` on testnet / regtest), **not** a hex address. A hex value makes every `bbc_getLogs` call fail, and the sync loop just retries without indexing.
 - `--ipfs-gateway` / `BBC_IPFS_GATEWAY` defaults to `https://ipfs.io/ipfs`. Metadata JSON is cached in SQLite; images are served through `/api/v1/ipfs/...` so the marketplace CSP can keep `img-src 'self'`.
 - Minted Imperial Tesserae NFTs appear in Collections, Explore, and Item views from `Minted` logs even before they are listed. Market-only items still use placeholder names until metadata is resolved.
-- Deploy the mint contract with `scripts/deploy-mint.sh --treasury <64-hex>` (encodes `init` args only; never broadcasts). Then call `init` once. Mint with `POST /api/v1/tx/encode/mint` and exact value `1000000000000000000`.
+- Deploy the mint contract with `scripts/deploy-mint.sh --treasury <64-hex>` (encodes `init` args only; never broadcasts). BBC runs `init` inside the deploy transaction itself, so put those encoded `init` args directly on the deploy tx (value `0`). There is no separate follow-up `init` call. Mint with `POST /api/v1/tx/encode/mint` and exact value `1000000000000000000`.
+- `--explorer-url` / `BBC_EXPLORER_URL` defaults to `https://explorer.blazarforce.net`. `/api/v1/mint/status` exposes `explorer_base_url` so the mint page can link `https://explorer.blazarforce.net/tx/<txid>`.
 - Listings and auctions are `pending` from `ListingCreated` / `AuctionCreated` until the NFT is deposited (`ListingActivated` / `AuctionActivated`, or a bid); both states are returned by `/api/v1/listings` and `/api/v1/auctions`.
 - Databases created by earlier pre-release builds should be deleted before upgrading; the schema adds columns that `CREATE TABLE IF NOT EXISTS` will not migrate (the `placeholder` columns are added automatically).
 
