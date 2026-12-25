@@ -138,9 +138,12 @@ function closeModal() {
 
 function showTxPayloadModal(title, encoded) {
   const jsonText = JSON.stringify(encoded, null, 2);
+  const extPanel = extensionTxPanelHtml(encoded);
   openModal(
     title,
-    '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
+    extPanel +
+      (extPanel ? '<h4 class="tx-fallback-head">Unsigned payload (fallback)</h4>' : "") +
+      '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
       esc(encoded.note || "Unsigned BBC transaction payload") +
       "</p>" +
       '<pre class="code-block" id="tx-json-pre">' + esc(jsonText) + "</pre>" +
@@ -154,6 +157,7 @@ function showTxPayloadModal(title, encoded) {
     document.getElementById("copy-tx-btn").textContent = "Copied!";
   };
   document.getElementById("close-tx-btn").onclick = closeModal;
+  bindExtensionTxPanel(encoded);
 }
 
 // ---------------------------------------------------------------------------
@@ -177,7 +181,16 @@ const BLAZAR_POLL_MS = 800;
 let bridgeConnect = null;
 
 function walletMode() {
-  return localStorage.getItem("bbc_wallet_mode") || "";
+  const m = localStorage.getItem("bbc_wallet_mode") || "";
+  // "blazar-wallet" is the legacy name written by the first Desktop Dapp Bridge release.
+  if (m === "blazar-wallet") return "desktop-bridge";
+  return m;
+}
+
+function walletModeLabel(mode) {
+  if (mode === "extension") return "Blazar Extension";
+  if (mode === "desktop-bridge") return "Blazar Desktop Wallet";
+  return "View-only";
 }
 
 function isBbcMainnetAddress(addr) {
@@ -309,7 +322,9 @@ async function connectBlazarWallet() {
       }
       state.walletAddress = address;
       localStorage.setItem("bbc_wallet_addr", address);
-      localStorage.setItem("bbc_wallet_mode", "blazar-wallet");
+      localStorage.setItem("bbc_wallet_mode", "desktop-bridge");
+      localStorage.removeItem("bbc_wallet_chain_id");
+      detachExtensionListeners();
       finish();
       updateWalletButton();
       closeModal();
@@ -327,35 +342,55 @@ function updateWalletButton() {
   const btn = document.getElementById("wallet-btn");
   if (!state.walletAddress) {
     btn.textContent = "Connect Wallet";
-    btn.title = "Connect Blazar Wallet or paste a BBC address";
+    btn.title = "Connect the Blazar Extension, Blazar Desktop Wallet, or paste a BBC address";
     return;
   }
-  const viaBridge = walletMode() === "blazar-wallet";
-  btn.textContent = (viaBridge ? "\u25cf " : "") + shortHex(state.walletAddress);
-  btn.title = viaBridge
-    ? "Connected with Blazar Wallet: " + state.walletAddress
-    : "Watching address: " + state.walletAddress;
+  const mode = walletMode();
+  const connected = mode === "extension" || mode === "desktop-bridge";
+  btn.textContent = "";
+  if (connected) btn.appendChild(document.createTextNode("\u25cf "));
+  btn.appendChild(document.createTextNode(shortHex(state.walletAddress)));
+  if (connected || mode === "manual") {
+    const badge = document.createElement("span");
+    badge.className = "wallet-mode-badge" + (mode === "extension" ? " ext" : "");
+    badge.textContent = mode === "extension" ? "Extension" : mode === "desktop-bridge" ? "Desktop" : "View-only";
+    btn.appendChild(badge);
+  }
+  btn.title =
+    (connected ? "Connected with " + walletModeLabel(mode) + ": " : "Watching address: ") + state.walletAddress;
 }
 
 function openWalletModal() {
   cancelBridgeConnect();
-  const viaBridge = !!state.walletAddress && walletMode() === "blazar-wallet";
+  const mode = state.walletAddress ? walletMode() : "";
   const connectedLine = state.walletAddress
     ? '<p class="wallet-connected mono">' +
-      esc(viaBridge ? "Connected with Blazar Wallet: " : "Watching address: ") +
+      esc(
+        mode === "extension" || mode === "desktop-bridge"
+          ? "Connected with " + walletModeLabel(mode) + ": "
+          : "Watching address (view-only): "
+      ) +
       esc(state.walletAddress) +
       "</p>"
     : "";
   openModal(
     "Connect Wallet",
     connectedLine +
+      '<div class="wallet-section" id="ext-section">' +
+      "<h4>Blazar Wallet Chrome Extension</h4>" +
+      '<p class="wallet-help" id="ext-help"></p>' +
+      '<div class="wallet-actions">' +
+      '<button class="btn-primary" id="ext-connect-btn">Connect Blazar Extension</button>' +
+      "</div>" +
+      '<p id="ext-status" class="wallet-status" role="status" aria-live="polite"></p>' +
+      "</div>" +
       '<div class="wallet-section">' +
-      "<h4>Connect Blazar Wallet</h4>" +
+      "<h4>Connect Blazar Desktop Wallet</h4>" +
       '<p class="wallet-help">Approve the connection in Blazar Wallet on this computer. The site only receives your public BBC address; private keys never leave the wallet. First time? Add <code>' +
       esc(window.location.origin) +
       "</code> in Blazar Wallet under Connect, then Allowed sites.</p>" +
       '<div class="wallet-actions">' +
-      '<button class="btn-primary" id="bridge-connect-btn">Connect Blazar Wallet</button>' +
+      '<button class="btn-secondary" id="bridge-connect-btn">Connect Blazar Desktop Wallet</button>' +
       '<button class="btn-secondary hidden" id="bridge-cancel-btn">Cancel</button>' +
       "</div>" +
       '<p id="bridge-status" class="wallet-status" role="status" aria-live="polite"></p>' +
@@ -363,18 +398,22 @@ function openWalletModal() {
       '<div class="wallet-section">' +
       "<h4>Or paste a public address (watch-only)</h4>" +
       '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
-      "Paste your 32-byte hex BBC address to view your holdings, listings, and prefill unsigned payloads. Blazar Bazaar never asks for private keys or seed phrases." +
+      "Paste your public BBC address (bbc1q... or 64 hex chars) to view your holdings, listings, and prefill unsigned payloads. Blazar Bazaar never asks for private keys or seed phrases." +
       "</p>" +
-      '<div class="field"><label>BBC Address (64 hex chars)</label>' +
-      '<input id="wallet-addr-input" class="mono" value="' + esc(state.walletAddress) + '" placeholder="b10000...0001" />' +
+      '<div class="field"><label>BBC Address</label>' +
+      '<input id="wallet-addr-input" class="mono" value="' + esc(state.walletAddress) + '" placeholder="bbc1q..." />' +
       "</div>" +
       '<div style="display:flex;gap:10px;margin-top:14px">' +
-      '<button class="btn-primary" id="save-wallet-btn">Save Address</button>' +
+      '<button class="btn-secondary" id="save-wallet-btn">Save Address</button>' +
       '<button class="btn-secondary" id="view-account-btn">View My Profile</button>' +
       '<button class="btn-secondary" id="clear-wallet-btn">Disconnect</button>' +
       "</div>" +
       "</div>"
   );
+  renderExtensionSection();
+  document.getElementById("ext-connect-btn").onclick = () => {
+    connectBlazarExtension();
+  };
   document.getElementById("bridge-connect-btn").onclick = () => {
     connectBlazarWallet();
   };
@@ -388,29 +427,465 @@ function openWalletModal() {
   };
   document.getElementById("save-wallet-btn").onclick = () => {
     const val = document.getElementById("wallet-addr-input").value.trim();
-    state.walletAddress = val;
-    localStorage.setItem("bbc_wallet_addr", val);
-    localStorage.setItem("bbc_wallet_mode", "manual");
-    updateWalletButton();
+    setManualAddress(val);
     closeModal();
   };
   document.getElementById("view-account-btn").onclick = () => {
     const val = document.getElementById("wallet-addr-input").value.trim();
     if (val) {
-      state.walletAddress = val;
-      localStorage.setItem("bbc_wallet_addr", val);
-      localStorage.setItem("bbc_wallet_mode", "manual");
-      updateWalletButton();
+      setManualAddress(val);
       closeModal();
       location.hash = "#account/" + encodeURIComponent(val);
     }
   };
   document.getElementById("clear-wallet-btn").onclick = () => {
-    state.walletAddress = "";
+    disconnectWallet().then(() => closeModal());
+  };
+}
+
+function setManualAddress(val) {
+  detachExtensionListeners();
+  state.walletAddress = val;
+  if (val) {
+    localStorage.setItem("bbc_wallet_addr", val);
+    localStorage.setItem("bbc_wallet_mode", "manual");
+  } else {
     localStorage.removeItem("bbc_wallet_addr");
     localStorage.removeItem("bbc_wallet_mode");
+  }
+  localStorage.removeItem("bbc_wallet_chain_id");
+  updateWalletButton();
+}
+
+async function disconnectWallet() {
+  const wasExtension = walletMode() === "extension";
+  detachExtensionListeners();
+  state.walletAddress = "";
+  localStorage.removeItem("bbc_wallet_addr");
+  localStorage.removeItem("bbc_wallet_mode");
+  localStorage.removeItem("bbc_wallet_chain_id");
+  updateWalletButton();
+  const p = extensionProvider();
+  if (wasExtension && p && typeof p.disconnect === "function") {
+    try {
+      await p.disconnect();
+    } catch (e) {
+      // Local disconnect already done; the extension may be locked or unavailable.
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Blazar Wallet Chrome Extension (window.blazar provider, v0.1.0)
+//
+// Verified against blazar-chrome-extension dist/inpage.js + dist/background.js:
+//   window.blazar is frozen; isBlazar === true; version "0.1.0".
+//   Fires window event "blazar#initialized" when injected (document_start).
+//   connect()    -> { address, publicKeyHex, chainId: 3149922305, network: "mainnet" }
+//   isConnected()-> boolean
+//   getAccount() -> { address, publicKeyHex | null, locked }
+//   disconnect() -> { disconnected: true }
+//   signAndSendTransaction(tx) -> { txid, rawTxHex, sender, feeMaxBase, simulation }
+//   Errors reject with Error(message string), e.g. "User rejected the request."
+//   on(event, fn) / removeListener(event, fn) exist, but v0.1.0 never emits events;
+//   we subscribe anyway (accountsChanged / disconnect / accountChanged) for forward-compat.
+//   tx types supported: "transfer" and "contractCall" only. Native Module-2 actions
+//   (CREATE_COLLECTION, MINT_TO, NFT TRANSFER) are NOT supported by the extension.
+//   contractCall: { type, contract (bbc1q...), entry (1..64 chars), argsHex,
+//     valueBase (decimal string; never together with valueBbc),
+//     maxStorageDeposit (decimal string, <= 10 BBC, fee + deposit <= 10 BBC; default "0"),
+//     gasLimit (optional int 1..30_000_000; default 800_000) }
+// ---------------------------------------------------------------------------
+const BBC_MAINNET_CHAIN_ID = 3149922305;
+// Cap for storage deposits a marketplace call may lock (refundable, charged per byte of
+// new state at 0.00001 BBC/byte). Well under the extension's 10 BBC ceiling, leaving
+// room for the fee so fee + maxStorageDeposit <= 10 BBC.
+const EXT_MAX_STORAGE_DEPOSIT_BASE = "1000000000000000000"; // 1 BBC
+const EXT_REFRESH_DELAY_MS = 6000;
+let extListeners = null;
+let extTxSeq = 0;
+
+function extensionProvider() {
+  try {
+    const p = window.blazar;
+    return p && p.isBlazar === true ? p : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function isExtensionMode() {
+  return !!state.walletAddress && walletMode() === "extension";
+}
+
+function extErrorMessage(err) {
+  let msg = "";
+  if (err && typeof err.message === "string") msg = err.message;
+  else if (typeof err === "string") msg = err;
+  else msg = "Unknown error";
+  msg = msg.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  if (msg.length > 400) msg = msg.slice(0, 400) + "\u2026";
+  return msg || "Unknown error";
+}
+
+function extSetStatus(id, text, kind) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "wallet-status" + (kind ? " " + kind : "");
+}
+
+function renderExtensionSection() {
+  const btn = document.getElementById("ext-connect-btn");
+  const help = document.getElementById("ext-help");
+  if (!btn || !help) return;
+  const p = extensionProvider();
+  if (p) {
+    btn.disabled = false;
+    btn.className = "btn-primary";
+    btn.textContent = isExtensionMode() ? "Reconnect Blazar Extension" : "Connect Blazar Extension";
+    help.textContent =
+      "Approve the connection in the Blazar Wallet extension" +
+      (typeof p.version === "string" ? " (v" + p.version.slice(0, 20) + ")" : "") +
+      ". The site receives your public BBC address, and contract actions can be signed and sent from this page after you approve each one in the extension.";
+  } else {
+    btn.disabled = true;
+    btn.className = "btn-secondary ext-unavailable";
+    btn.textContent = "Blazar Extension not detected";
+    help.textContent =
+      "The Blazar Wallet Chrome Extension is not detected in this browser. Install and unlock it, then reload this page, or use Blazar Desktop Wallet or manual address paste below.";
+  }
+}
+
+window.addEventListener("blazar#initialized", () => {
+  renderExtensionSection();
+  restoreExtensionSession();
+});
+
+function detachExtensionListeners() {
+  if (!extListeners) return;
+  const { provider, handlers } = extListeners;
+  extListeners = null;
+  if (!provider || typeof provider.removeListener !== "function") return;
+  for (const [name, fn] of handlers) {
+    try {
+      provider.removeListener(name, fn);
+    } catch (e) {
+      // ignore
+    }
+  }
+}
+
+function attachExtensionListeners(provider) {
+  detachExtensionListeners();
+  if (!provider || typeof provider.on !== "function") return;
+  const onAccounts = (payload) => {
+    if (!isExtensionMode()) return;
+    let next = "";
+    if (typeof payload === "string") next = payload;
+    else if (Array.isArray(payload)) next = String(payload[0] || "");
+    else if (payload && typeof payload === "object") {
+      next = String(payload.address || (Array.isArray(payload.accounts) ? payload.accounts[0] : "") || "");
+    }
+    next = next.trim();
+    if (!next) {
+      clearExtensionSession("The Blazar Extension disconnected this site.");
+      return;
+    }
+    if (!isBbcMainnetAddress(next)) return;
+    state.walletAddress = next;
+    localStorage.setItem("bbc_wallet_addr", next);
+    updateWalletButton();
+  };
+  const onDisconnect = () => {
+    if (!isExtensionMode()) return;
+    clearExtensionSession("The Blazar Extension disconnected this site.");
+  };
+  const handlers = [
+    ["accountsChanged", onAccounts],
+    ["accountChanged", onAccounts],
+    ["disconnect", onDisconnect],
+  ];
+  for (const [name, fn] of handlers) {
+    try {
+      provider.on(name, fn);
+    } catch (e) {
+      // ignore
+    }
+  }
+  extListeners = { provider, handlers };
+}
+
+function clearExtensionSession(reason) {
+  detachExtensionListeners();
+  state.walletAddress = "";
+  localStorage.removeItem("bbc_wallet_addr");
+  localStorage.removeItem("bbc_wallet_mode");
+  localStorage.removeItem("bbc_wallet_chain_id");
+  updateWalletButton();
+  if (reason) extSetStatus("ext-status", reason, "");
+}
+
+async function connectBlazarExtension() {
+  const p = extensionProvider();
+  if (!p) {
+    renderExtensionSection();
+    return;
+  }
+  const btn = document.getElementById("ext-connect-btn");
+  if (btn) btn.disabled = true;
+  extSetStatus("ext-status", "Waiting for approval in the Blazar Extension\u2026", "waiting");
+  try {
+    const acct = await p.connect();
+    const address = acct && typeof acct === "object" ? String(acct.address || "").trim() : "";
+    if (!isBbcMainnetAddress(address)) {
+      throw new Error("The Blazar Extension did not return a BBC mainnet address (bbc1q\u2026).");
+    }
+    if (acct.chainId !== undefined && acct.chainId !== null && Number(acct.chainId) !== BBC_MAINNET_CHAIN_ID) {
+      throw new Error("The Blazar Extension is not on BBC mainnet (chainId " + String(acct.chainId).slice(0, 20) + ").");
+    }
+    if (acct.network !== undefined && acct.network !== "mainnet") {
+      throw new Error("The Blazar Extension is not on BBC mainnet.");
+    }
+    cancelBridgeConnect();
+    state.walletAddress = address;
+    localStorage.setItem("bbc_wallet_addr", address);
+    localStorage.setItem("bbc_wallet_mode", "extension");
+    localStorage.setItem("bbc_wallet_chain_id", String(BBC_MAINNET_CHAIN_ID));
+    attachExtensionListeners(p);
     updateWalletButton();
     closeModal();
+  } catch (err) {
+    extSetStatus("ext-status", "Extension connection failed: " + extErrorMessage(err), "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+// On reload, keep an extension session only if the extension still lists this site as connected.
+async function restoreExtensionSession() {
+  if (walletMode() !== "extension" || !state.walletAddress) return;
+  const p = extensionProvider();
+  if (!p) {
+    updateWalletButton();
+    return;
+  }
+  attachExtensionListeners(p);
+  try {
+    if (typeof p.isConnected === "function") {
+      const connected = await p.isConnected();
+      if (walletMode() !== "extension") return;
+      if (connected !== true) {
+        clearExtensionSession("");
+        return;
+      }
+    }
+    if (typeof p.getAccount === "function") {
+      const acct = await p.getAccount();
+      if (walletMode() !== "extension") return;
+      const addr = acct && typeof acct === "object" ? String(acct.address || "").trim() : "";
+      if (isBbcMainnetAddress(addr) && addr !== state.walletAddress) {
+        state.walletAddress = addr;
+        localStorage.setItem("bbc_wallet_addr", addr);
+      }
+    }
+  } catch (e) {
+    // Keep the stored session; signing will surface any real error.
+  }
+  updateWalletButton();
+}
+
+// Returns { tx } for a signable contract call, or { reason } explaining the fallback.
+function buildExtensionTx(encoded) {
+  if (!encoded || typeof encoded !== "object") return { reason: "No transaction payload." };
+  if (encoded.module !== undefined && encoded.module !== null) {
+    return {
+      reason:
+        "This is a native Module-" + String(encoded.module).slice(0, 4) +
+        " transaction. The Blazar Extension signs contract calls and plain BBC transfers only, so copy the unsigned payload below and sign it with Blazar Wallet or bbc-sdk.",
+    };
+  }
+  if (encoded.action_type !== "CallContract") {
+    return { reason: "This transaction is not a contract call, so it cannot be signed by the Blazar Extension. Use the unsigned payload below." };
+  }
+  const contract = String(encoded.contract || "").trim();
+  if (!isBbcMainnetAddress(contract)) {
+    return { reason: "The contract address is not a BBC mainnet bbc1q\u2026 address, so the Blazar Extension cannot sign this. Use the unsigned payload below." };
+  }
+  const entry = String(encoded.entry || "").trim();
+  if (!entry || entry.length > 64) {
+    return { reason: "The contract entry point is missing or invalid. Use the unsigned payload below." };
+  }
+  const argsHex = String(encoded.args_hex ?? "").trim().replace(/^0x/, "");
+  if (argsHex && (argsHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(argsHex))) {
+    return { reason: "The encoded arguments are not valid hex. Use the unsigned payload below." };
+  }
+  const valueBase = String(encoded.value_base ?? "0").trim();
+  if (!/^\d+$/.test(valueBase)) {
+    return { reason: "The encoded value is not a base-unit integer. Use the unsigned payload below." };
+  }
+  const tx = {
+    type: "contractCall",
+    contract,
+    entry,
+    argsHex,
+    valueBase,
+    maxStorageDeposit: EXT_MAX_STORAGE_DEPOSIT_BASE,
+  };
+  if (encoded.gas_limit !== undefined && encoded.gas_limit !== null) {
+    const g = Number(encoded.gas_limit);
+    if (Number.isInteger(g) && g >= 1 && g <= 30000000) tx.gasLimit = g;
+  }
+  return { tx };
+}
+
+function baseToBbcText(base) {
+  try {
+    const v = BigInt(String(base));
+    const whole = v / 1000000000000000000n;
+    const frac = (v % 1000000000000000000n).toString().padStart(18, "0").replace(/0+$/, "");
+    return frac ? whole.toString() + "." + frac : whole.toString();
+  } catch (e) {
+    return String(base);
+  }
+}
+
+function extensionTxPanelHtml(encoded) {
+  if (!isExtensionMode()) return "";
+  const built = buildExtensionTx(encoded);
+  if (!built.tx) {
+    return (
+      '<div class="ext-tx-panel fallback" id="ext-tx-panel">' +
+      "<h4>Blazar Extension</h4>" +
+      '<p class="wallet-help" id="ext-tx-note">' + esc(built.reason) + "</p>" +
+      "</div>"
+    );
+  }
+  const tx = built.tx;
+  return (
+    '<div class="ext-tx-panel" id="ext-tx-panel">' +
+    "<h4>Sign with Blazar Extension</h4>" +
+    '<div class="kv-row"><span>Contract</span><span class="mono">' + esc(tx.contract) + "</span></div>" +
+    '<div class="kv-row"><span>Entry</span><span class="mono">' + esc(tx.entry) + "</span></div>" +
+    '<div class="kv-row"><span>Value</span><span>' + esc(baseToBbcText(tx.valueBase)) + " BBC</span></div>" +
+    '<div class="kv-row"><span>Max storage deposit</span><span>' + esc(baseToBbcText(tx.maxStorageDeposit)) + " BBC (cap, refundable)</span></div>" +
+    '<div class="wallet-actions" style="margin-top:12px">' +
+    '<button class="btn-primary" id="ext-sign-btn">Sign &amp; Send with Blazar Extension</button>' +
+    '<button class="btn-secondary hidden" id="ext-refresh-btn">Refresh marketplace</button>' +
+    "</div>" +
+    '<p id="ext-tx-status" class="wallet-status" role="status" aria-live="polite"></p>' +
+    '<div id="ext-tx-result" class="ext-tx-result hidden"></div>' +
+    "</div>"
+  );
+}
+
+async function refreshMarketplaceView() {
+  try {
+    const [health, stats, collections, listings, auctions, mintStatus] = await Promise.all([
+      apiGet("/api/v1/health"),
+      apiGet("/api/v1/stats"),
+      apiGet("/api/v1/collections"),
+      apiGet("/api/v1/listings"),
+      apiGet("/api/v1/auctions"),
+      apiGet("/api/v1/mint/status"),
+    ]);
+    state.health = health;
+    state.stats = stats;
+    state.collections = collections;
+    state.listings = listings;
+    state.auctions = auctions;
+    state.mintStatus = mintStatus;
+    await route();
+  } catch (e) {
+    // Leave the current view; the user can reload.
+  }
+}
+
+function bindExtensionTxPanel(encoded) {
+  const btn = document.getElementById("ext-sign-btn");
+  if (!btn) return;
+  const refreshBtn = document.getElementById("ext-refresh-btn");
+  if (refreshBtn) refreshBtn.onclick = () => refreshMarketplaceView();
+  btn.onclick = async () => {
+    const seq = ++extTxSeq;
+    const p = extensionProvider();
+    if (!p || typeof p.signAndSendTransaction !== "function") {
+      extSetStatus("ext-tx-status", "The Blazar Extension is not available. Copy the unsigned payload below instead.", "error");
+      return;
+    }
+    if (!isExtensionMode()) {
+      extSetStatus("ext-tx-status", "Connect the Blazar Extension first.", "error");
+      return;
+    }
+    const built = buildExtensionTx(encoded);
+    if (!built.tx) {
+      extSetStatus("ext-tx-status", built.reason, "error");
+      return;
+    }
+    btn.disabled = true;
+    extSetStatus("ext-tx-status", "Waiting for Blazar Extension approval\u2026", "waiting");
+    try {
+      // Make sure the extension still authorizes this site and the account did not change.
+      if (typeof p.isConnected === "function") {
+        const connected = await p.isConnected();
+        if (connected !== true) throw new Error("This site is no longer connected to the Blazar Extension. Reconnect and try again.");
+      }
+      if (typeof p.getAccount === "function") {
+        const acct = await p.getAccount();
+        const addr = acct && typeof acct === "object" ? String(acct.address || "").trim() : "";
+        if (addr && addr !== state.walletAddress) {
+          if (!isBbcMainnetAddress(addr)) throw new Error("The Blazar Extension returned an unexpected account.");
+          state.walletAddress = addr;
+          localStorage.setItem("bbc_wallet_addr", addr);
+          updateWalletButton();
+        }
+      }
+      const res = await p.signAndSendTransaction(built.tx);
+      if (seq !== extTxSeq) return;
+      const txid = res && typeof res === "object" ? String(res.txid || res.txHash || "") : typeof res === "string" ? res : "";
+      extSetStatus("ext-tx-status", "Submitted to BBC mainnet.", "");
+      const out = document.getElementById("ext-tx-result");
+      if (out) {
+        out.classList.remove("hidden");
+        out.textContent = "";
+        const label = document.createElement("div");
+        label.textContent = "Transaction ID";
+        const idEl = document.createElement("div");
+        idEl.className = "mono ext-txid";
+        idEl.id = "ext-txid";
+        idEl.textContent = txid || "(the extension did not return a txid)";
+        out.appendChild(label);
+        out.appendChild(idEl);
+        if (txid) {
+          const copy = document.createElement("button");
+          copy.className = "btn-secondary";
+          copy.id = "ext-copy-txid";
+          copy.textContent = "Copy txid";
+          copy.onclick = () => {
+            navigator.clipboard.writeText(txid);
+            copy.textContent = "Copied!";
+          };
+          out.appendChild(copy);
+        }
+        const hint = document.createElement("div");
+        hint.className = "wallet-help";
+        hint.style.margin = "8px 0 0";
+        hint.textContent = "The marketplace refreshes automatically in a few seconds, once the indexer sees the transaction.";
+        out.appendChild(hint);
+      }
+      btn.textContent = "Submitted";
+      if (refreshBtn) refreshBtn.classList.remove("hidden");
+      setTimeout(() => refreshMarketplaceView(), EXT_REFRESH_DELAY_MS);
+    } catch (err) {
+      if (seq !== extTxSeq) return;
+      const msg = extErrorMessage(err);
+      const rejected = /rejected/i.test(msg);
+      extSetStatus(
+        "ext-tx-status",
+        (rejected ? "Transaction not approved: " : "Transaction failed: ") + msg,
+        "error"
+      );
+      btn.disabled = false;
+    }
   };
 }
 
@@ -1160,6 +1635,7 @@ async function boot() {
     if (!location.hash || location.hash === "#explore") renderExplore();
   });
   updateWalletButton();
+  restoreExtensionSession();
 
   const [health, stats, collections, listings, auctions, mintStatus] = await Promise.all([
     apiGet("/api/v1/health"),

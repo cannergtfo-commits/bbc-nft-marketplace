@@ -77,4 +77,26 @@ The **Connect Wallet** button can connect to Blazar Wallet's local Dapp Bridge (
 1. In Blazar Wallet, open **Connect → Allowed sites** and add `https://nft.blazarforce.net`.
 2. On the site, click **Connect Wallet → Connect Blazar Wallet**, then approve the request in Blazar Wallet.
 
-The bridge only shares your public `bbc1q...` address with the site (watch/profile use). It does not sign or broadcast transactions; Buy, Bid, List, Mint, and Withdraw still produce unsigned payloads to sign with Blazar Wallet or `bbc-sdk`. Pasting a public address manually (watch-only) remains available as a fallback.
+The bridge only shares your public `bbc1q...` address with the site (watch/profile use). It does not sign or broadcast transactions. Pasting a public address manually (watch-only) remains available as a fallback.
+
+### Blazar Wallet Chrome Extension (`window.blazar`)
+
+If the Blazar Wallet Chrome Extension is installed, the Connect Wallet dialog shows **Connect Blazar Extension** as the primary option (it is picked up automatically, including when the extension injects `window.blazar` after page load via the `blazar#initialized` event). **Connect Blazar Desktop Wallet** (`http://127.0.0.1:47371`) and manual address paste stay available as fallbacks. The header button shows a badge for the connection mode: Extension, Desktop, or View-only.
+
+While connected through the extension, contract-call actions show a **Sign & Send with Blazar Extension** button above the unsigned payload. The site builds `{ type: "contractCall", contract, entry, argsHex, valueBase, maxStorageDeposit }` (storage-deposit cap 1 BBC, under the extension's 10 BBC ceiling; `gasLimit` is left to the extension default unless the encoder supplies one). The extension quotes the fee and nonce, shows the decoded transaction for approval, simulates it (`bbc_simulate`, fail-closed), signs, and broadcasts. The site then shows the returned `txid` and refreshes the marketplace view.
+
+| Action | Encoder | Extension signing |
+| --- | --- | --- |
+| Buy listing | `buy_listing` | Signed & sent via extension |
+| Place bid | `place_bid` | Signed & sent via extension |
+| Settle auction | `settle_auction` | Signed & sent via extension |
+| Make escrowed offer | `make_offer` | Signed & sent via extension |
+| List for sale, step 1 (intent) | `create_listing` | Signed & sent via extension |
+| Start auction, step 1 (intent) | `create_auction` | Signed & sent via extension |
+| Imperial Tesserae mint | `mint` | Signed & sent via extension |
+| Withdraw proceeds | `withdraw` | Signed & sent via extension |
+| Create collection | Module-2 `CREATE_COLLECTION` | Unsigned payload only (extension does not support native Module-2) |
+| Mint unique NFT | Module-2 `MINT_TO` | Unsigned payload only (extension does not support native Module-2) |
+| List / auction step 2: deposit NFT to escrow | Module-2 `TRANSFER` (done in wallet) | Unsigned payload only |
+
+In Desktop and manual modes, every action keeps the unsigned payload + copy flow.
