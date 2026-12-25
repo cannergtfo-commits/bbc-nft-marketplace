@@ -5,6 +5,7 @@ members = [
     "bbc-contract-env",
     "contracts/nft-market",
     "contracts/nft-mint",
+    "contracts/nft-collection-offers",
     "crates/bbc-nft-indexer",
 ]
 

@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("BBC_NFT_DB").unwrap_or_else(|_| "bbc-nft-marketplace.sqlite".to_string());
     let mut market_contract = env::var("BBC_MARKET_CONTRACT").unwrap_or_default();
     let mut mint_contract = env::var("BBC_MINT_CONTRACT").unwrap_or_default();
+    let mut offers_contract = env::var("BBC_OFFERS_CONTRACT").unwrap_or_default();
     let mut ipfs_gateway =
         env::var("BBC_IPFS_GATEWAY").unwrap_or_else(|_| "https://ipfs.io/ipfs".to_string());
     let mut explorer_base_url = env::var("BBC_EXPLORER_URL")
@@ -76,6 +77,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mint_contract = v.clone();
                 }
             }
+            "--offers-contract" => {
+                i = i.saturating_add(1);
+                if let Some(v) = args.get(i) {
+                    offers_contract = v.clone();
+                }
+            }
             "--ipfs-gateway" => {
                 i = i.saturating_add(1);
                 if let Some(v) = args.get(i) {
@@ -104,6 +111,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "--mint-contract / BBC_MINT_CONTRACT should be a bech32m address (bbc1q... / tbbc1... / rbbc1...), not hex"
             );
         }
+        if !offers_contract.is_empty() && !looks_like_bech32m_contract(&offers_contract) {
+            tracing::warn!(
+                "--offers-contract / BBC_OFFERS_CONTRACT should be a bech32m address (bbc1q... / tbbc1... / rbbc1...), not hex"
+            );
+        }
     }
 
     let db = Db::open(&db_path)?;
@@ -115,6 +127,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if market_contract.is_empty() {
             market_contract = "rbbc1qblazarbazaarmarketdemo0000000000000".to_string();
         }
+        if offers_contract.is_empty() {
+            offers_contract = "rbbc1qblazarbazaaroffersdemo000000000000".to_string();
+        }
     }
     let shared_db = Arc::new(Mutex::new(db));
 
@@ -122,8 +137,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sync_db = Arc::clone(&shared_db);
         let sync_contract = market_contract.clone();
         let sync_mint = mint_contract.clone();
+        let sync_offers = offers_contract.clone();
         tokio::spawn(async move {
-            rpc::run_sync_loop(rpc_url, sync_db, sync_contract, sync_mint).await;
+            rpc::run_sync_loop(rpc_url, sync_db, sync_contract, sync_mint, sync_offers).await;
         });
         let meta_db = Arc::clone(&shared_db);
         let gw = ipfs_gateway.clone();
@@ -141,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         market_contract,
         mint_contract,
+        offers_contract,
         ipfs_gateway,
         explorer_base_url: crate::api::normalize_explorer_base_url(&explorer_base_url),
     };
