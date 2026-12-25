@@ -27,7 +27,7 @@ const APP_JS: &str = include_str!("../../../web/app.js");
 const MINT_ART_JS: &str = include_str!("../../../web/mint-art.js");
 const FAVICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='16' fill='#2081e2'/><text x='16' y='22' text-anchor='middle' fill='#fff' font-size='18' font-family='sans-serif' font-weight='700'>B</text></svg>";
 
-/// Default Blazar Bot Chain explorer used to build `/tx/<txid>` links on the mint page.
+/// Default Blazar Bot Chain explorer used to build `/#/tx/<txid>` links on the mint page.
 pub const DEFAULT_EXPLORER_BASE_URL: &str = "https://explorer.blazarforce.net";
 
 /// Accept an https explorer origin (or localhost http) and strip a trailing slash.

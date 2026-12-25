@@ -909,7 +909,7 @@ function safeTxid(txid) {
 function explorerTxUrl(status, txid) {
   const id = safeTxid(txid);
   if (!id) return "";
-  return explorerBase(status) + "/tx/" + encodeURIComponent(id);
+  return explorerBase(status) + "/#/tx/" + encodeURIComponent(id);
 }
 
 function mintArtSrc(mint) {
