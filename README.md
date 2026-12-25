@@ -62,3 +62,19 @@ cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bb
 - Deploy the mint contract with `scripts/deploy-mint.sh --treasury <64-hex>` (encodes `init` args only; never broadcasts). Then call `init` once. Mint with `POST /api/v1/tx/encode/mint` and exact value `1000000000000000000`.
 - Listings and auctions are `pending` from `ListingCreated` / `AuctionCreated` until the NFT is deposited (`ListingActivated` / `AuctionActivated`, or a bid); both states are returned by `/api/v1/listings` and `/api/v1/auctions`.
 - Databases created by earlier pre-release builds should be deleted before upgrading; the schema adds columns that `CREATE TABLE IF NOT EXISTS` will not migrate (the `placeholder` columns are added automatically).
+
+## Live Mainnet Deployment
+
+- **Marketplace contract (`nft-market`):** `bbc1qprvyfjg42js69gmz4pm44apf4shkth3zwvra2x2nedp4na45muecf0aqxr` (0% protocol fee, `version = 1`)
+- **Deploy tx:** `406b78330c0691ce2b17b0f4c28521ce22389b854504b24f582eb3e1a0e1c95f` (block `28,059`, 2026-12-25)
+- **`code_hash`:** `ab1c01f31e84489739e7b4d82bbd3c6b64279e3227b04d6e18bcadc929736a2c`
+- **Live site:** https://nft.blazarforce.net/
+
+### Connecting Blazar Wallet
+
+The **Connect Wallet** button can connect to Blazar Wallet's local Dapp Bridge (`http://127.0.0.1:47371`) on the same computer:
+
+1. In Blazar Wallet, open **Connect → Allowed sites** and add `https://nft.blazarforce.net`.
+2. On the site, click **Connect Wallet → Connect Blazar Wallet**, then approve the request in Blazar Wallet.
+
+The bridge only shares your public `bbc1q...` address with the site (watch/profile use). It does not sign or broadcast transactions; Buy, Bid, List, Mint, and Withdraw still produce unsigned payloads to sign with Blazar Wallet or `bbc-sdk`. Pasting a public address manually (watch-only) remains available as a fallback.

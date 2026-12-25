@@ -132,6 +132,7 @@ function openModal(title, html) {
 }
 
 function closeModal() {
+  cancelBridgeConnect();
   document.getElementById("modal-backdrop").classList.add("hidden");
 }
 
@@ -155,17 +156,213 @@ function showTxPayloadModal(title, encoded) {
   document.getElementById("close-tx-btn").onclick = closeModal;
 }
 
+// ---------------------------------------------------------------------------
+// Blazar Wallet Dapp Bridge (local, http://127.0.0.1:47371)
+//
+// Wire format (Blazar Wallet crates/blazar-core/src/http.rs + sdk/eip1193.js):
+//   POST /api/dapp/request  { origin, chain, method, params_json }
+//     -> 200 { ok: true, data: { id, origin, chain, method, params_json, status, result_json, created_unix } }
+//     -> error { ok: false, error: { code, message }, extra } (a site not on the
+//        allowlist is refused with no CORS header, so the browser only sees a failed fetch)
+//   GET /api/dapp/{id} -> { ok: true, data: { ..., status: "pending" | "approved" | "rejected", result_json } }
+//     approved result_json = '{"address":"bbc1q..."}', rejected = '{"error":"rejected"}'
+//   "chain" is the wallet's kebab-case Chain enum: "bbc-mainnet" for BBC mainnet.
+// The wallet trusts the browser's Origin header, not the body's origin field.
+// The bridge only shares the account address; it does not sign transactions.
+// ---------------------------------------------------------------------------
+const BLAZAR_BRIDGE = "http://127.0.0.1:47371";
+const BLAZAR_BRIDGE_CHAIN = "bbc-mainnet";
+const BLAZAR_CONNECT_TIMEOUT_MS = 60000;
+const BLAZAR_POLL_MS = 800;
+let bridgeConnect = null;
+
+function walletMode() {
+  return localStorage.getItem("bbc_wallet_mode") || "";
+}
+
+function isBbcMainnetAddress(addr) {
+  return /^bbc1q[02-9ac-hj-np-z]{6,90}$/.test(String(addr || ""));
+}
+
+function cancelBridgeConnect() {
+  if (bridgeConnect) {
+    bridgeConnect.cancelled = true;
+    bridgeConnect = null;
+  }
+}
+
+function bridgeSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function bridgeSetStatus(text, kind) {
+  const el = document.getElementById("bridge-status");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "wallet-status" + (kind ? " " + kind : "");
+}
+
+function bridgeAllowlistHint() {
+  return (
+    "Open Blazar Wallet, go to Connect, then Allowed sites, add " +
+    window.location.origin +
+    ", and retry. Also make sure Blazar Wallet is open on this computer."
+  );
+}
+
+async function bridgeJson(res) {
+  try {
+    return await res.json();
+  } catch (e) {
+    return null;
+  }
+}
+
+async function connectBlazarWallet() {
+  cancelBridgeConnect();
+  const session = { cancelled: false };
+  bridgeConnect = session;
+  const btn = document.getElementById("bridge-connect-btn");
+  const cancelBtn = document.getElementById("bridge-cancel-btn");
+  if (btn) btn.disabled = true;
+  if (cancelBtn) cancelBtn.classList.remove("hidden");
+  bridgeSetStatus("Contacting Blazar Wallet\u2026", "");
+
+  const finish = () => {
+    if (bridgeConnect === session) bridgeConnect = null;
+    const b = document.getElementById("bridge-connect-btn");
+    const c = document.getElementById("bridge-cancel-btn");
+    if (b) b.disabled = false;
+    if (c) c.classList.add("hidden");
+  };
+  const failWith = (text) => {
+    if (session.cancelled) return;
+    bridgeSetStatus(text, "error");
+    finish();
+  };
+
+  let id = "";
+  try {
+    const res = await fetch(BLAZAR_BRIDGE + "/api/dapp/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        origin: window.location.origin,
+        chain: BLAZAR_BRIDGE_CHAIN,
+        method: "bbc_connect",
+        params_json: "[]",
+      }),
+    });
+    const body = await bridgeJson(res);
+    if (session.cancelled) return;
+    if (!res.ok || !body || body.ok !== true || !body.data || !body.data.id) {
+      const msg = body && body.error && body.error.message ? String(body.error.message) : "";
+      failWith(
+        "Blazar Wallet did not accept the connection request" +
+          (msg ? " (" + msg + ")" : "") +
+          ". " +
+          bridgeAllowlistHint()
+      );
+      return;
+    }
+    id = String(body.data.id);
+  } catch (e) {
+    if (session.cancelled) return;
+    failWith("Could not reach Blazar Wallet at " + BLAZAR_BRIDGE + ". " + bridgeAllowlistHint());
+    return;
+  }
+
+  bridgeSetStatus("Waiting for approval in Blazar Wallet\u2026", "waiting");
+  const deadline = Date.now() + BLAZAR_CONNECT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await bridgeSleep(BLAZAR_POLL_MS);
+    if (session.cancelled) return;
+    let body = null;
+    try {
+      const res = await fetch(BLAZAR_BRIDGE + "/api/dapp/" + encodeURIComponent(id));
+      body = await bridgeJson(res);
+      if (session.cancelled) return;
+      if (res.status === 404) {
+        failWith("Blazar Wallet no longer has this connection request. Please retry.");
+        return;
+      }
+    } catch (e) {
+      if (session.cancelled) return;
+      failWith("Lost contact with Blazar Wallet. " + bridgeAllowlistHint());
+      return;
+    }
+    const data = body && body.ok === true ? body.data : null;
+    if (!data) continue;
+    if (data.status === "approved") {
+      let address = "";
+      try {
+        const parsed = JSON.parse(data.result_json || "{}");
+        address = String(parsed.address || "").trim();
+      } catch (e) {
+        address = "";
+      }
+      if (!isBbcMainnetAddress(address)) {
+        failWith(
+          "Blazar Wallet approved the request but did not return a BBC mainnet address (bbc1q\u2026). Make sure the wallet is unlocked and has a BBC account."
+        );
+        return;
+      }
+      state.walletAddress = address;
+      localStorage.setItem("bbc_wallet_addr", address);
+      localStorage.setItem("bbc_wallet_mode", "blazar-wallet");
+      finish();
+      updateWalletButton();
+      closeModal();
+      return;
+    }
+    if (data.status === "rejected") {
+      failWith("The connection request was rejected in Blazar Wallet.");
+      return;
+    }
+  }
+  failWith("Timed out waiting for approval in Blazar Wallet (60 seconds). Please retry.");
+}
+
 function updateWalletButton() {
   const btn = document.getElementById("wallet-btn");
-  btn.textContent = state.walletAddress
-    ? shortHex(state.walletAddress)
-    : "Connect Address";
+  if (!state.walletAddress) {
+    btn.textContent = "Connect Wallet";
+    btn.title = "Connect Blazar Wallet or paste a BBC address";
+    return;
+  }
+  const viaBridge = walletMode() === "blazar-wallet";
+  btn.textContent = (viaBridge ? "\u25cf " : "") + shortHex(state.walletAddress);
+  btn.title = viaBridge
+    ? "Connected with Blazar Wallet: " + state.walletAddress
+    : "Watching address: " + state.walletAddress;
 }
 
 function openWalletModal() {
+  cancelBridgeConnect();
+  const viaBridge = !!state.walletAddress && walletMode() === "blazar-wallet";
+  const connectedLine = state.walletAddress
+    ? '<p class="wallet-connected mono">' +
+      esc(viaBridge ? "Connected with Blazar Wallet: " : "Watching address: ") +
+      esc(state.walletAddress) +
+      "</p>"
+    : "";
   openModal(
-    "Connect BBC Address",
-    '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
+    "Connect Wallet",
+    connectedLine +
+      '<div class="wallet-section">' +
+      "<h4>Connect Blazar Wallet</h4>" +
+      '<p class="wallet-help">Approve the connection in Blazar Wallet on this computer. The site only receives your public BBC address; private keys never leave the wallet. First time? Add <code>' +
+      esc(window.location.origin) +
+      "</code> in Blazar Wallet under Connect, then Allowed sites.</p>" +
+      '<div class="wallet-actions">' +
+      '<button class="btn-primary" id="bridge-connect-btn">Connect Blazar Wallet</button>' +
+      '<button class="btn-secondary hidden" id="bridge-cancel-btn">Cancel</button>' +
+      "</div>" +
+      '<p id="bridge-status" class="wallet-status" role="status" aria-live="polite"></p>' +
+      "</div>" +
+      '<div class="wallet-section">' +
+      "<h4>Or paste a public address (watch-only)</h4>" +
+      '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
       "Paste your 32-byte hex BBC address to view your holdings, listings, and prefill unsigned payloads. Blazar Bazaar never asks for private keys or seed phrases." +
       "</p>" +
       '<div class="field"><label>BBC Address (64 hex chars)</label>' +
@@ -175,12 +372,25 @@ function openWalletModal() {
       '<button class="btn-primary" id="save-wallet-btn">Save Address</button>' +
       '<button class="btn-secondary" id="view-account-btn">View My Profile</button>' +
       '<button class="btn-secondary" id="clear-wallet-btn">Disconnect</button>' +
+      "</div>" +
       "</div>"
   );
+  document.getElementById("bridge-connect-btn").onclick = () => {
+    connectBlazarWallet();
+  };
+  document.getElementById("bridge-cancel-btn").onclick = () => {
+    cancelBridgeConnect();
+    const b = document.getElementById("bridge-connect-btn");
+    const c = document.getElementById("bridge-cancel-btn");
+    if (b) b.disabled = false;
+    if (c) c.classList.add("hidden");
+    bridgeSetStatus("Connection cancelled.", "");
+  };
   document.getElementById("save-wallet-btn").onclick = () => {
     const val = document.getElementById("wallet-addr-input").value.trim();
     state.walletAddress = val;
     localStorage.setItem("bbc_wallet_addr", val);
+    localStorage.setItem("bbc_wallet_mode", "manual");
     updateWalletButton();
     closeModal();
   };
@@ -189,6 +399,7 @@ function openWalletModal() {
     if (val) {
       state.walletAddress = val;
       localStorage.setItem("bbc_wallet_addr", val);
+      localStorage.setItem("bbc_wallet_mode", "manual");
       updateWalletButton();
       closeModal();
       location.hash = "#account/" + encodeURIComponent(val);
@@ -197,6 +408,7 @@ function openWalletModal() {
   document.getElementById("clear-wallet-btn").onclick = () => {
     state.walletAddress = "";
     localStorage.removeItem("bbc_wallet_addr");
+    localStorage.removeItem("bbc_wallet_mode");
     updateWalletButton();
     closeModal();
   };

@@ -63,7 +63,7 @@ fn lock_err_resp() -> Response {
 
 pub fn build_router(state: AppState) -> Router {
     let csp = HeaderValue::from_static(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:47371; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
     );
     Router::new()
         .route("/", get(serve_index))
@@ -1246,6 +1246,67 @@ mod tests {
         if let Ok(r) = r {
             let body: serde_json::Value = r.json().await.unwrap_or_default();
             assert_eq!(body.as_array().map(Vec::len), Some(2));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn csp_connect_src_allows_blazar_wallet_bridge() {
+        let db = Db::open(":memory:").ok();
+        assert!(db.is_some());
+        let Some(db) = db else { return };
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        for path in ["/", "/app.js"] {
+            let resp = client.get(format!("{base}{path}")).send().await;
+            assert!(resp.is_ok(), "GET {path} failed");
+            let Ok(r) = resp else { return };
+            assert_eq!(r.status(), 200);
+            let csp = r
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                csp.contains("connect-src 'self' http://127.0.0.1:47371;"),
+                "CSP on {path} must allow the Blazar Wallet Dapp Bridge: {csp}"
+            );
+            // Every other strict directive is preserved.
+            for directive in [
+                "default-src 'self';",
+                "script-src 'self';",
+                "style-src 'self' 'unsafe-inline';",
+                "img-src 'self' data:;",
+                "object-src 'none';",
+                "base-uri 'self';",
+                "frame-ancestors 'none'",
+            ] {
+                assert!(
+                    csp.contains(directive),
+                    "CSP on {path} lost {directive}: {csp}"
+                );
+            }
+            assert!(!csp.contains("'unsafe-eval'"));
+            assert!(!csp.contains("connect-src *"));
         }
         server.abort();
     }
