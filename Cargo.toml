@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+exclude = ["tools"]
+members = [
+    "bbc-contract-env",
+    "contracts/nft-market",
+    "crates/bbc-nft-indexer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+bbc-contract-sdk = { path = "vendor/bbc-contract-sdk" }
+bbc-contract-env = { path = "bbc-contract-env" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+float_arithmetic = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+overflow-checks = true

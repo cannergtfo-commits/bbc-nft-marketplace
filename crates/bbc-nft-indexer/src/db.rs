@@ -1,0 +1,2350 @@
+//! SQLite storage layer for the BBC NFT Marketplace indexer.
+
+use crate::codec::{MarketEvent, ONE_BBC, format_bbc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+
+pub type SharedDb = Arc<Mutex<Db>>;
+
+pub struct Db {
+    conn: Connection,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HealthDto {
+    pub status: &'static str,
+    pub mode: String,
+    pub indexed_height: u64,
+    pub recommended_confirmations: u64,
+    pub market_contract: String,
+    pub contract_code_hash: &'static str,
+    pub notice: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsDto {
+    pub indexed_height: u64,
+    pub recommended_confirmations: u64,
+    pub collections_count: i64,
+    pub items_count: i64,
+    pub active_listings: i64,
+    pub active_auctions: i64,
+    pub active_offers: i64,
+    pub total_sales: i64,
+    pub total_volume_bbc: String,
+    pub protocol_fee_bps: u16,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CollectionDto {
+    pub id: String,
+    pub creator: String,
+    pub name: String,
+    pub description: String,
+    pub flags: u8,
+    pub royalty_bps: u16,
+    pub enforced_royalty_bps: u16,
+    pub metadata_hash: String,
+    pub art_seed: String,
+    pub created_height: u64,
+    pub items_count: i64,
+    pub owners_count: i64,
+    pub floor_bbc: Option<String>,
+    pub volume_bbc: String,
+    pub sales_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ItemDto {
+    pub coll_id: String,
+    pub coll_name: String,
+    pub item_id: u64,
+    pub name: String,
+    pub owner: String,
+    pub creator: String,
+    pub supply: String,
+    pub metadata_hash: String,
+    pub frozen: bool,
+    pub royalty_bps: u16,
+    pub enforced_royalty_bps: u16,
+    pub traits: serde_json::Value,
+    pub art_seed: String,
+    pub minted_height: u64,
+    pub confirmations: u64,
+    pub listing: Option<ListingDto>,
+    pub auction: Option<AuctionDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ListingDto {
+    pub id: u64,
+    pub coll_id: String,
+    pub coll_name: String,
+    pub item_id: u64,
+    pub item_name: String,
+    pub art_seed: String,
+    pub seller: String,
+    pub price_base: String,
+    pub price_bbc: String,
+    pub status: String,
+    pub created_height: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuctionDto {
+    pub id: u64,
+    pub coll_id: String,
+    pub coll_name: String,
+    pub item_id: u64,
+    pub item_name: String,
+    pub art_seed: String,
+    pub seller: String,
+    pub reserve_base: String,
+    pub reserve_bbc: String,
+    pub min_increment_bps: u16,
+    pub start_height: u64,
+    pub end_height: u64,
+    pub blocks_remaining: u64,
+    pub extended_blocks: u64,
+    pub highest_bidder: String,
+    pub highest_bid_base: String,
+    pub highest_bid_bbc: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OfferDto {
+    pub id: u64,
+    pub coll_id: String,
+    pub item_id: u64,
+    pub buyer: String,
+    pub amount_base: String,
+    pub amount_bbc: String,
+    pub expires_at: u64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActivityDto {
+    pub id: i64,
+    pub event_type: String,
+    pub coll_id: String,
+    pub coll_name: String,
+    pub item_id: u64,
+    pub item_name: String,
+    pub from_addr: String,
+    pub to_addr: String,
+    pub amount_bbc: String,
+    pub royalty_bbc: String,
+    pub block_height: u64,
+    pub confirmations: u64,
+    pub txid: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CollectionDetailDto {
+    pub collection: CollectionDto,
+    pub items: Vec<ItemDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ItemDetailDto {
+    pub item: ItemDto,
+    pub offers: Vec<OfferDto>,
+    pub activity: Vec<ActivityDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountDto {
+    pub address: String,
+    pub owned_items: Vec<ItemDto>,
+    pub active_listings: Vec<ListingDto>,
+    pub active_offers: Vec<OfferDto>,
+    pub activity: Vec<ActivityDto>,
+}
+
+/// Default row cap for list endpoints (L-5).
+pub const DEFAULT_LIST_LIMIT: i64 = 100;
+/// Hard maximum row cap for list endpoints (L-5).
+pub const MAX_LIST_LIMIT: i64 = 500;
+
+/// Clamp an optional client `limit` to `1..=MAX_LIST_LIMIT` (default 100).
+pub fn clamp_list_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT)
+}
+
+/// `item_id` is stored as a decimal TEXT string so the full `u64` range is lossless (L-6).
+fn item_key(id: u64) -> String {
+    id.to_string()
+}
+
+fn parse_item_key(s: &str) -> u64 {
+    s.parse::<u64>().unwrap_or(0)
+}
+
+/// One indexed block: `(height, block_id)` on the chain we indexed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedBlock {
+    pub height: u64,
+    pub block_id: String,
+}
+
+/// One raw contract log as served by `bbc_getLogs`, stored in chain order for replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawLog {
+    pub height: u64,
+    pub block_id: String,
+    pub txid: String,
+    pub tx_index: u32,
+    pub log_index: u32,
+    pub topic: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+fn sql_height(h: u64) -> i64 {
+    i64::try_from(h).unwrap_or(i64::MAX)
+}
+
+type CollectionRow = (String, String, String, String, u8, u16, String, String, u64);
+
+fn parse_base_or_zero(s: &str) -> u128 {
+    s.parse::<u128>().unwrap_or(0)
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self, rusqlite::Error> {
+        let conn = if path == ":memory:" {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            CREATE TABLE IF NOT EXISTS sync_state (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS collections (
+                id TEXT PRIMARY KEY,
+                creator TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                flags INTEGER NOT NULL DEFAULT 0,
+                royalty_bps INTEGER NOT NULL DEFAULT 0,
+                metadata_hash TEXT NOT NULL,
+                art_seed TEXT NOT NULL DEFAULT '',
+                created_height INTEGER NOT NULL DEFAULT 0,
+                placeholder INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS items (
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                creator TEXT NOT NULL,
+                supply TEXT NOT NULL DEFAULT '1',
+                metadata_hash TEXT NOT NULL,
+                frozen INTEGER NOT NULL DEFAULT 0,
+                traits_json TEXT NOT NULL DEFAULT '[]',
+                art_seed TEXT NOT NULL DEFAULT '',
+                minted_height INTEGER NOT NULL DEFAULT 0,
+                base_owner TEXT NOT NULL DEFAULT '',
+                placeholder INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (coll_id, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS listings (
+                id INTEGER PRIMARY KEY,
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                seller TEXT NOT NULL,
+                price_base TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS auctions (
+                id INTEGER PRIMARY KEY,
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                seller TEXT NOT NULL,
+                reserve_base TEXT NOT NULL,
+                min_increment_bps INTEGER NOT NULL,
+                start_height INTEGER NOT NULL,
+                end_height INTEGER NOT NULL,
+                extended_blocks INTEGER NOT NULL DEFAULT 0,
+                highest_bidder TEXT NOT NULL DEFAULT '',
+                highest_bid_base TEXT NOT NULL DEFAULT '0',
+                status TEXT NOT NULL,
+                created_height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS offers (
+                id INTEGER PRIMARY KEY,
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                buyer TEXT NOT NULL,
+                amount_base TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                from_addr TEXT NOT NULL,
+                to_addr TEXT NOT NULL,
+                amount_base TEXT NOT NULL DEFAULT '0',
+                royalty_base TEXT NOT NULL DEFAULT '0',
+                fee_base TEXT NOT NULL DEFAULT '0',
+                block_height INTEGER NOT NULL,
+                txid TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS indexed_blocks (
+                height INTEGER PRIMARY KEY,
+                block_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS raw_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                height INTEGER NOT NULL,
+                block_id TEXT NOT NULL DEFAULT '',
+                txid TEXT NOT NULL DEFAULT '',
+                tx_index INTEGER NOT NULL DEFAULT 0,
+                log_index INTEGER NOT NULL DEFAULT 0,
+                topic TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_raw_events_order ON raw_events(height, tx_index, log_index, seq);
+            CREATE INDEX IF NOT EXISTS idx_items_owner ON items(owner);
+            CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status, coll_id);
+            CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions(status, end_height);
+            CREATE INDEX IF NOT EXISTS idx_activity_height ON activity(block_height DESC);
+            ",
+        )?;
+        // Pre-release databases created before the placeholder columns existed: add them.
+        for table in ["collections", "items"] {
+            let has: bool = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                names.iter().any(|n| n == "placeholder")
+            };
+            if !has {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN placeholder INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn set_meta(&self, key: &str, val: &str) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO sync_state(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT v FROM sync_state WHERE k = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn indexed_height(&self) -> u64 {
+        self.get_meta("indexed_height")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn recommended_confirmations(&self) -> u64 {
+        self.get_meta("recommended_confirmations")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(120)
+    }
+
+    /// Block id stored for an indexed `height`, if that height was indexed.
+    pub fn indexed_block_id(&self, height: u64) -> Result<Option<String>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT block_id FROM indexed_blocks WHERE height = ?1",
+                params![sql_height(height)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+    }
+
+    /// Highest stored indexed block height (`None` if no block hashes are stored yet).
+    pub fn highest_indexed_block(&self) -> Result<Option<u64>, rusqlite::Error> {
+        let v: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(height) FROM indexed_blocks", [], |r| r.get(0))?;
+        Ok(v.and_then(|h| u64::try_from(h).ok()))
+    }
+
+    /// True when a pre-reorg-tracking database has an indexed height but no stored block
+    /// hashes, so its history cannot be verified and must be rebuilt from the chain.
+    pub fn needs_hash_rebuild(&self) -> Result<bool, rusqlite::Error> {
+        Ok(self.indexed_height() > 0 && self.highest_indexed_block()?.is_none())
+    }
+
+    /// Roll back everything above `ancestor` and deterministically rebuild the derived
+    /// projections by replaying the surviving `raw_events` in chain order, all inside one
+    /// SQLite transaction (H-2).
+    /// `ancestor = None` means no common ancestor was found: drop every indexed block/event.
+    pub fn rollback_to_ancestor(&self, ancestor: Option<u64>) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        match ancestor {
+            Some(a) => {
+                let h = sql_height(a);
+                tx.execute("DELETE FROM raw_events WHERE height > ?1", params![h])?;
+                tx.execute("DELETE FROM indexed_blocks WHERE height > ?1", params![h])?;
+            }
+            None => {
+                tx.execute("DELETE FROM raw_events", [])?;
+                tx.execute("DELETE FROM indexed_blocks", [])?;
+            }
+        }
+        Self::rebuild_projections(&tx)?;
+        tx.execute(
+            "INSERT INTO sync_state(k, v) VALUES('indexed_height', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![ancestor.unwrap_or(0).to_string()],
+        )?;
+        tx.commit()
+    }
+
+    /// Wipe derived projection tables and replay every stored raw event in order.
+    fn rebuild_projections(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+        tx.execute("DELETE FROM listings", [])?;
+        tx.execute("DELETE FROM auctions", [])?;
+        tx.execute("DELETE FROM offers", [])?;
+        tx.execute("DELETE FROM activity", [])?;
+        // N-1: placeholder collections/items are derived from market events, so drop them and
+        // let the replay recreate exactly the ones the surviving events reference.
+        tx.execute("DELETE FROM items WHERE placeholder = 1", [])?;
+        tx.execute("DELETE FROM collections WHERE placeholder = 1", [])?;
+        tx.execute(
+            "UPDATE items SET owner = base_owner WHERE base_owner <> ''",
+            [],
+        )?;
+        let rows: Vec<(i64, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT height, txid, topic, data FROM raw_events
+                 ORDER BY height ASC, tx_index ASC, log_index ASC, seq ASC",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (height, txid, topic_hex, data_hex) in rows {
+            let topic = crate::codec::parse_hex32(&topic_hex).ok();
+            let data = hex::decode(&data_hex).ok();
+            if let (Some(topic), Some(data)) = (topic, data)
+                && let Some(ev) = crate::codec::decode_market_event(&topic, &data)
+            {
+                let h = u64::try_from(height).unwrap_or(0);
+                Self::apply_market_event_on(tx, &ev, h, &txid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Store one fully fetched block range (block hashes + raw logs) and apply its decoded
+    /// market events, atomically. `blocks` must cover every height in the range.
+    pub fn commit_block_range(
+        &self,
+        blocks: &[IndexedBlock],
+        logs: &[RawLog],
+        indexed_to: u64,
+    ) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        for b in blocks {
+            tx.execute(
+                "INSERT INTO indexed_blocks(height, block_id) VALUES(?1, ?2)
+                 ON CONFLICT(height) DO UPDATE SET block_id = excluded.block_id",
+                params![sql_height(b.height), b.block_id],
+            )?;
+        }
+        for l in logs {
+            tx.execute(
+                "INSERT INTO raw_events(height, block_id, txid, tx_index, log_index, topic, data)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    sql_height(l.height),
+                    l.block_id,
+                    l.txid,
+                    i64::from(l.tx_index),
+                    i64::from(l.log_index),
+                    hex::encode(l.topic),
+                    hex::encode(&l.data)
+                ],
+            )?;
+            if let Some(ev) = crate::codec::decode_market_event(&l.topic, &l.data) {
+                Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO sync_state(k, v) VALUES('indexed_height', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![indexed_to.to_string()],
+        )?;
+        tx.commit()
+    }
+
+    #[cfg(test)]
+    pub fn apply_market_event(
+        &self,
+        ev: &MarketEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        Self::apply_market_event_on(&self.conn, ev, block_height, txid)
+    }
+
+    /// N-1: make sure a collections row exists for coll_id. Live mode only sees market-contract
+    /// events, so a missing collection gets a placeholder row ("Collection <short id>") that later
+    /// metadata lookups can overwrite. Existing rows are never modified here.
+    fn ensure_collection_on(
+        conn: &Connection,
+        coll_id: &str,
+        height: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let short: String = coll_id.chars().take(8).collect();
+        conn.execute(
+            "INSERT OR IGNORE INTO collections(id, creator, name, metadata_hash, created_height, placeholder)
+             VALUES(?1, '', ?2, '', ?3, 1)",
+            params![coll_id, format!("Collection {short}"), height],
+        )?;
+        Ok(())
+    }
+
+    /// N-1: make sure an items row exists for (coll_id, item_id) and record the owner known
+    /// from the market event. owner is the current owner (empty if the event does not reveal
+    /// it); base_owner is the owner before any market sale, used to restore state on reorg.
+    /// Rows that already exist only get an owner filled in when they have none yet.
+    fn ensure_item_on(
+        conn: &Connection,
+        coll_id: &str,
+        item_id: u64,
+        owner: &str,
+        base_owner: &str,
+        height: i64,
+    ) -> Result<(), rusqlite::Error> {
+        Self::ensure_collection_on(conn, coll_id, height)?;
+        let key = item_key(item_id);
+        conn.execute(
+            "INSERT OR IGNORE INTO items(coll_id, item_id, name, owner, creator, metadata_hash, minted_height, base_owner, placeholder)
+             VALUES(?1, ?2, ?3, ?4, '', '', ?5, ?6, 1)",
+            params![coll_id, key, format!("Item #{item_id}"), owner, height, base_owner],
+        )?;
+        if !owner.is_empty() {
+            conn.execute(
+                "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3 AND owner = ''",
+                params![owner, coll_id, key],
+            )?;
+        }
+        if !base_owner.is_empty() {
+            conn.execute(
+                "UPDATE items SET base_owner = ?1 WHERE coll_id = ?2 AND item_id = ?3 AND base_owner = ''",
+                params![base_owner, coll_id, key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record the collection creator learned from a settlement event (only if still unknown).
+    fn note_collection_creator_on(
+        conn: &Connection,
+        coll_id: &str,
+        creator: &str,
+    ) -> Result<(), rusqlite::Error> {
+        if creator.is_empty() || creator.chars().all(|c| c == '0') {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE collections SET creator = ?1 WHERE id = ?2 AND creator = ''",
+            params![creator, coll_id],
+        )?;
+        Ok(())
+    }
+
+    /// N-2: one on-chain ItemLock per item, so a new listing/auction intent replaces any earlier
+    /// pending or active listing AND auction for that (coll_id, item_id) without a cancel event.
+    fn supersede_item_intents_on(
+        conn: &Connection,
+        coll_id: &str,
+        item_id: u64,
+        keep_listing: Option<u64>,
+        keep_auction: Option<u64>,
+    ) -> Result<(), rusqlite::Error> {
+        let key = item_key(item_id);
+        conn.execute(
+            "UPDATE listings SET status = 'superseded'
+             WHERE coll_id = ?1 AND item_id = ?2 AND status IN ('pending', 'active') AND id <> ?3",
+            params![
+                coll_id,
+                key,
+                keep_listing
+                    .and_then(|v| i64::try_from(v).ok())
+                    .unwrap_or(-1)
+            ],
+        )?;
+        conn.execute(
+            "UPDATE auctions SET status = 'superseded'
+             WHERE coll_id = ?1 AND item_id = ?2 AND status IN ('pending', 'active') AND id <> ?3",
+            params![
+                coll_id,
+                key,
+                keep_auction
+                    .and_then(|v| i64::try_from(v).ok())
+                    .unwrap_or(-1)
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn apply_market_event_on(
+        conn: &Connection,
+        ev: &MarketEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let h = i64::try_from(block_height).unwrap_or(i64::MAX);
+        match ev {
+            MarketEvent::ListingCreated {
+                listing_id,
+                seller,
+                coll_id,
+                item_id,
+                price_base,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                // L-3 / N-2: a newer intent supersedes earlier pending/active listings and auctions.
+                Self::supersede_item_intents_on(conn, coll_id, *item_id, Some(*listing_id), None)?;
+                // N-2: the intent is pending until the NFT is deposited (ListingActivated).
+                conn.execute(
+                    "INSERT OR REPLACE INTO listings(id, coll_id, item_id, seller, price_base, status, created_height)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+                    params![
+                        i64::try_from(*listing_id).unwrap_or(0),
+                        coll_id,
+                        item_key(*item_id),
+                        seller,
+                        price_base,
+                        h
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Listing', ?1, ?2, ?3, '', ?4, ?5, ?6)",
+                    params![coll_id, item_key(*item_id), seller, price_base, h, txid],
+                )?;
+            }
+            MarketEvent::ListingActivated { listing_id } => {
+                conn.execute(
+                    "UPDATE listings SET status = 'active' WHERE id = ?1 AND status = 'pending'",
+                    params![i64::try_from(*listing_id).unwrap_or(0)],
+                )?;
+            }
+            MarketEvent::ListingCancelled { listing_id } => {
+                conn.execute(
+                    "UPDATE listings SET status = 'cancelled' WHERE id = ?1",
+                    params![i64::try_from(*listing_id).unwrap_or(0)],
+                )?;
+            }
+            MarketEvent::ItemSold {
+                listing_id,
+                seller,
+                buyer,
+                coll_id,
+                item_id,
+                price_base,
+                royalty_base,
+                fee_base,
+                creator,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                Self::note_collection_creator_on(conn, coll_id, creator)?;
+                conn.execute(
+                    "UPDATE listings SET status = 'sold' WHERE id = ?1",
+                    params![i64::try_from(*listing_id).unwrap_or(0)],
+                )?;
+                // Remember the pre-market owner once so a reorg replay can restore it.
+                conn.execute(
+                    "UPDATE items SET base_owner = owner WHERE coll_id = ?1 AND item_id = ?2 AND base_owner = '' AND owner <> ''",
+                    params![coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                    params![buyer, coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, royalty_base, fee_base, block_height, txid)
+                     VALUES('Sale', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        coll_id,
+                        item_key(*item_id),
+                        seller,
+                        buyer,
+                        price_base,
+                        royalty_base,
+                        fee_base,
+                        h,
+                        txid
+                    ],
+                )?;
+            }
+            MarketEvent::AuctionCreated {
+                auction_id,
+                seller,
+                coll_id,
+                item_id,
+                reserve_base,
+                min_increment_bps,
+                start_height,
+                end_height,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                // L-3 / N-2: a newer intent supersedes earlier pending/active auctions and listings.
+                Self::supersede_item_intents_on(conn, coll_id, *item_id, None, Some(*auction_id))?;
+                // N-2: the intent is pending until the NFT is deposited (AuctionActivated / bid).
+                conn.execute(
+                    "INSERT OR REPLACE INTO auctions(id, coll_id, item_id, seller, reserve_base, min_increment_bps, start_height, end_height, status, created_height)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+                    params![
+                        i64::try_from(*auction_id).unwrap_or(0),
+                        coll_id,
+                        item_key(*item_id),
+                        seller,
+                        reserve_base,
+                        i64::from(*min_increment_bps),
+                        i64::try_from(*start_height).unwrap_or(0),
+                        i64::try_from(*end_height).unwrap_or(0),
+                        h
+                    ],
+                )?;
+            }
+            MarketEvent::AuctionActivated { auction_id } => {
+                conn.execute(
+                    "UPDATE auctions SET status = 'active' WHERE id = ?1 AND status = 'pending'",
+                    params![i64::try_from(*auction_id).unwrap_or(0)],
+                )?;
+            }
+            MarketEvent::BidPlaced {
+                auction_id,
+                bidder,
+                bid_base,
+                new_end_height,
+            } => {
+                conn.execute(
+                    "UPDATE auctions SET highest_bidder = ?1, highest_bid_base = ?2, end_height = ?3, status = 'active' WHERE id = ?4 AND status IN ('pending', 'active')",
+                    params![
+                        bidder,
+                        bid_base,
+                        i64::try_from(*new_end_height).unwrap_or(0),
+                        i64::try_from(*auction_id).unwrap_or(0)
+                    ],
+                )?;
+            }
+            MarketEvent::AuctionCancelled { auction_id } => {
+                conn.execute(
+                    "UPDATE auctions SET status = 'cancelled' WHERE id = ?1",
+                    params![i64::try_from(*auction_id).unwrap_or(0)],
+                )?;
+            }
+            MarketEvent::AuctionSettled {
+                auction_id,
+                seller,
+                winner,
+                coll_id,
+                item_id,
+                price_base,
+                royalty_base,
+                fee_base,
+                creator,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                Self::note_collection_creator_on(conn, coll_id, creator)?;
+                conn.execute(
+                    "UPDATE auctions SET status = 'settled' WHERE id = ?1",
+                    params![i64::try_from(*auction_id).unwrap_or(0)],
+                )?;
+                if parse_base_or_zero(price_base) > 0 {
+                    // Remember the pre-market owner once so a reorg replay can restore it.
+                    conn.execute(
+                        "UPDATE items SET base_owner = owner WHERE coll_id = ?1 AND item_id = ?2 AND base_owner = '' AND owner <> ''",
+                        params![coll_id, item_key(*item_id)],
+                    )?;
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![winner, coll_id, item_key(*item_id)],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, royalty_base, fee_base, block_height, txid)
+                         VALUES('AuctionSale', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            coll_id,
+                            item_key(*item_id),
+                            seller,
+                            winner,
+                            price_base,
+                            royalty_base,
+                            fee_base,
+                            h,
+                            txid
+                        ],
+                    )?;
+                }
+            }
+            MarketEvent::OfferMade {
+                offer_id,
+                buyer,
+                coll_id,
+                item_id,
+                amount_base,
+                expires_at,
+            } => {
+                // The bidder is not the owner; record the item with an unknown owner for now.
+                Self::ensure_item_on(conn, coll_id, *item_id, "", "", h)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO offers(id, coll_id, item_id, buyer, amount_base, expires_at, status, created_height)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)",
+                    params![
+                        i64::try_from(*offer_id).unwrap_or(0),
+                        coll_id,
+                        item_key(*item_id),
+                        buyer,
+                        amount_base,
+                        i64::try_from(*expires_at).unwrap_or(0),
+                        h
+                    ],
+                )?;
+            }
+            MarketEvent::OfferCancelled { offer_id } => {
+                conn.execute(
+                    "UPDATE offers SET status = 'cancelled' WHERE id = ?1",
+                    params![i64::try_from(*offer_id).unwrap_or(0)],
+                )?;
+            }
+            MarketEvent::OfferAccepted {
+                offer_id,
+                seller,
+                buyer,
+                coll_id,
+                item_id,
+                price_base,
+                royalty_base,
+                fee_base,
+                creator,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                Self::note_collection_creator_on(conn, coll_id, creator)?;
+                conn.execute(
+                    "UPDATE offers SET status = 'accepted' WHERE id = ?1",
+                    params![i64::try_from(*offer_id).unwrap_or(0)],
+                )?;
+                // Remember the pre-market owner once so a reorg replay can restore it.
+                conn.execute(
+                    "UPDATE items SET base_owner = owner WHERE coll_id = ?1 AND item_id = ?2 AND base_owner = '' AND owner <> ''",
+                    params![coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                    params![buyer, coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, royalty_base, fee_base, block_height, txid)
+                     VALUES('OfferSale', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        coll_id,
+                        item_key(*item_id),
+                        seller,
+                        buyer,
+                        price_base,
+                        royalty_base,
+                        fee_base,
+                        h,
+                        txid
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_stats(&self) -> Result<StatsDto, rusqlite::Error> {
+        let collections_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
+        let items_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+        let active_listings: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM listings WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_auctions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM auctions WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_offers: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM offers WHERE status = 'active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT amount_base FROM activity WHERE event_type IN ('Sale', 'AuctionSale', 'OfferSale')",
+        )?;
+        let mut total_vol = 0u128;
+        let mut total_sales = 0i64;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let s = row?;
+            total_vol = total_vol.saturating_add(parse_base_or_zero(&s));
+            total_sales = total_sales.saturating_add(1);
+        }
+        Ok(StatsDto {
+            indexed_height: self.indexed_height(),
+            recommended_confirmations: self.recommended_confirmations(),
+            collections_count,
+            items_count,
+            active_listings,
+            active_auctions,
+            active_offers,
+            total_sales,
+            total_volume_bbc: format_bbc(total_vol),
+            protocol_fee_bps: 0,
+        })
+    }
+
+    fn collection_stats(
+        &self,
+        coll_id: &str,
+    ) -> Result<(i64, i64, Option<String>, String, i64), rusqlite::Error> {
+        let items_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE coll_id = ?1",
+            params![coll_id],
+            |r| r.get(0),
+        )?;
+        let owners_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT owner) FROM items WHERE coll_id = ?1",
+            params![coll_id],
+            |r| r.get(0),
+        )?;
+        let mut l_stmt = self
+            .conn
+            .prepare("SELECT price_base FROM listings WHERE coll_id = ?1 AND status = 'active'")?;
+        let mut min_price: Option<u128> = None;
+        for row in l_stmt.query_map(params![coll_id], |r| r.get::<_, String>(0))? {
+            let p = parse_base_or_zero(&row?);
+            if p > 0 {
+                min_price = Some(min_price.map_or(p, |cur| cur.min(p)));
+            }
+        }
+        let mut a_stmt = self.conn.prepare(
+            "SELECT amount_base FROM activity WHERE coll_id = ?1 AND event_type IN ('Sale', 'AuctionSale', 'OfferSale')",
+        )?;
+        let mut vol = 0u128;
+        let mut sales = 0i64;
+        for row in a_stmt.query_map(params![coll_id], |r| r.get::<_, String>(0))? {
+            vol = vol.saturating_add(parse_base_or_zero(&row?));
+            sales = sales.saturating_add(1);
+        }
+        Ok((
+            items_count,
+            owners_count,
+            min_price.map(format_bbc),
+            format_bbc(vol),
+            sales,
+        ))
+    }
+
+    pub fn list_collections(&self, limit: i64) -> Result<Vec<CollectionDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, creator, name, description, flags, royalty_bps, metadata_hash, art_seed, created_height
+             FROM collections ORDER BY created_height ASC LIMIT ?1",
+        )?;
+        let raw: Vec<CollectionRow> = stmt
+            .query_map(params![clamp_list_limit(Some(limit))], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    u8::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    u16::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    r.get(6)?,
+                    r.get(7)?,
+                    u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(raw.len());
+        for (
+            id,
+            creator,
+            name,
+            description,
+            flags,
+            royalty_bps,
+            metadata_hash,
+            art_seed,
+            created_height,
+        ) in raw
+        {
+            let (items_count, owners_count, floor_bbc, volume_bbc, sales_count) =
+                self.collection_stats(&id)?;
+            out.push(CollectionDto {
+                id,
+                creator,
+                name,
+                description,
+                flags,
+                royalty_bps,
+                enforced_royalty_bps: royalty_bps.min(2500),
+                metadata_hash,
+                art_seed,
+                created_height,
+                items_count,
+                owners_count,
+                floor_bbc,
+                volume_bbc,
+                sales_count,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_collection(
+        &self,
+        coll_id: &str,
+    ) -> Result<Option<CollectionDetailDto>, rusqlite::Error> {
+        // N-4: look the collection up by primary key instead of scanning the first 500 rows.
+        let row: Option<CollectionRow> = self
+            .conn
+            .query_row(
+                "SELECT id, creator, name, description, flags, royalty_bps, metadata_hash, art_seed, created_height
+                 FROM collections WHERE id = ?1",
+                params![coll_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        u8::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                        u16::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                        r.get(6)?,
+                        r.get(7)?,
+                        u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            creator,
+            name,
+            description,
+            flags,
+            royalty_bps,
+            metadata_hash,
+            art_seed,
+            created_height,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let (items_count, owners_count, floor_bbc, volume_bbc, sales_count) =
+            self.collection_stats(&id)?;
+        let collection = CollectionDto {
+            id,
+            creator,
+            name,
+            description,
+            flags,
+            royalty_bps,
+            enforced_royalty_bps: royalty_bps.min(2500),
+            metadata_hash,
+            art_seed,
+            created_height,
+            items_count,
+            owners_count,
+            floor_bbc,
+            volume_bbc,
+            sales_count,
+        };
+        let items = self.list_items_for_collection(coll_id)?;
+        Ok(Some(CollectionDetailDto { collection, items }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_item_dto(
+        &self,
+        coll_id: String,
+        coll_name: String,
+        item_id: u64,
+        name: String,
+        owner: String,
+        creator: String,
+        supply: String,
+        metadata_hash: String,
+        frozen: bool,
+        royalty_bps: u16,
+        traits_json: String,
+        art_seed: String,
+        minted_height: u64,
+    ) -> Result<ItemDto, rusqlite::Error> {
+        let head = self.indexed_height();
+        let confirmations = head.saturating_sub(minted_height).saturating_add(1);
+        let listing = self.find_active_listing_for_item(&coll_id, item_id)?;
+        let auction = self.find_active_auction_for_item(&coll_id, item_id)?;
+        let traits = serde_json::from_str(&traits_json).unwrap_or_else(|_| serde_json::json!([]));
+        Ok(ItemDto {
+            coll_id,
+            coll_name,
+            item_id,
+            name,
+            owner,
+            creator,
+            supply,
+            metadata_hash,
+            frozen,
+            royalty_bps,
+            enforced_royalty_bps: royalty_bps.min(2500),
+            traits,
+            art_seed,
+            minted_height,
+            confirmations,
+            listing,
+            auction,
+        })
+    }
+
+    fn list_items_for_collection(&self, coll_id: &str) -> Result<Vec<ItemDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+             FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+             WHERE i.coll_id = ?1 ORDER BY length(i.item_id) ASC, i.item_id ASC LIMIT ?2",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map(params![coll_id, MAX_LIST_LIMIT], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    parse_item_key(&r.get::<_, String>(2)?),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                    u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh) in
+            rows
+        {
+            out.push(self.build_item_dto(
+                cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_item(
+        &self,
+        coll_id: &str,
+        item_id: u64,
+    ) -> Result<Option<ItemDetailDto>, rusqlite::Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+                 FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+                 WHERE i.coll_id = ?1 AND i.item_id = ?2",
+                params![coll_id, item_key(item_id)],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        parse_item_key(&r.get::<_, String>(2)?),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)? != 0,
+                        u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            cid,
+            cname,
+            iid,
+            name,
+            owner,
+            creator,
+            supply,
+            mhash,
+            frozen,
+            roy,
+            tjson,
+            seed,
+            mh,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let item = self.build_item_dto(
+            cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+        )?;
+        let offers = self.list_offers(Some(coll_id), Some(item_id), MAX_LIST_LIMIT)?;
+        let activity = self.list_activity(Some(coll_id), Some(item_id), 50)?;
+        Ok(Some(ItemDetailDto {
+            item,
+            offers,
+            activity,
+        }))
+    }
+
+    fn find_active_listing_for_item(
+        &self,
+        coll_id: &str,
+        item_id: u64,
+    ) -> Result<Option<ListingDto>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+                 FROM listings l
+                 LEFT JOIN collections c ON c.id = l.coll_id
+                 LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
+                 WHERE l.coll_id = ?1 AND l.item_id = ?2 AND l.status IN ('pending', 'active')
+                 ORDER BY l.id DESC LIMIT 1",
+                params![coll_id, item_key(item_id)],
+                |r| {
+                    let price_base: String = r.get(7)?;
+                    Ok(ListingDto {
+                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        coll_id: r.get(1)?,
+                        coll_name: r.get(2)?,
+                        item_id: parse_item_key(&r.get::<_, String>(3)?),
+                        item_name: r.get(4)?,
+                        art_seed: r.get(5)?,
+                        seller: r.get(6)?,
+                        price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+                        price_base,
+                        status: r.get(8)?,
+                        created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+    }
+
+    fn find_active_auction_for_item(
+        &self,
+        coll_id: &str,
+        item_id: u64,
+    ) -> Result<Option<AuctionDto>, rusqlite::Error> {
+        let head = self.indexed_height();
+        self.conn
+            .query_row(
+                "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+                 FROM auctions a
+                 LEFT JOIN collections c ON c.id = a.coll_id
+                 LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
+                 WHERE a.coll_id = ?1 AND a.item_id = ?2 AND a.status IN ('pending', 'active')
+                 ORDER BY a.id DESC LIMIT 1",
+                params![coll_id, item_key(item_id)],
+                |r| {
+                    let reserve_base: String = r.get(7)?;
+                    let end_height = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+                    let highest_bid_base: String = r.get(13)?;
+                    Ok(AuctionDto {
+                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        coll_id: r.get(1)?,
+                        coll_name: r.get(2)?,
+                        item_id: parse_item_key(&r.get::<_, String>(3)?),
+                        item_name: r.get(4)?,
+                        art_seed: r.get(5)?,
+                        seller: r.get(6)?,
+                        reserve_bbc: format_bbc(parse_base_or_zero(&reserve_base)),
+                        reserve_base,
+                        min_increment_bps: u16::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                        start_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                        end_height,
+                        blocks_remaining: end_height.saturating_sub(head),
+                        extended_blocks: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+                        highest_bidder: r.get(12)?,
+                        highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
+                        highest_bid_base,
+                        status: r.get(14)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn list_listings(
+        &self,
+        coll_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ListingDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+             FROM listings l
+             LEFT JOIN collections c ON c.id = l.coll_id
+             LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
+             WHERE l.status IN ('pending', 'active') AND (?1 IS NULL OR l.coll_id = ?1)
+             ORDER BY l.created_height DESC, l.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![coll_filter, clamp_list_limit(Some(limit))], |r| {
+                let price_base: String = r.get(7)?;
+                Ok(ListingDto {
+                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    coll_id: r.get(1)?,
+                    coll_name: r.get(2)?,
+                    item_id: parse_item_key(&r.get::<_, String>(3)?),
+                    item_name: r.get(4)?,
+                    art_seed: r.get(5)?,
+                    seller: r.get(6)?,
+                    price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+                    price_base,
+                    status: r.get(8)?,
+                    created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_auctions(
+        &self,
+        coll_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuctionDto>, rusqlite::Error> {
+        let head = self.indexed_height();
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+             FROM auctions a
+             LEFT JOIN collections c ON c.id = a.coll_id
+             LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
+             WHERE a.status IN ('pending', 'active') AND (?1 IS NULL OR a.coll_id = ?1)
+             ORDER BY a.end_height ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![coll_filter, clamp_list_limit(Some(limit))], |r| {
+                let reserve_base: String = r.get(7)?;
+                let end_height = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+                let highest_bid_base: String = r.get(13)?;
+                Ok(AuctionDto {
+                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    coll_id: r.get(1)?,
+                    coll_name: r.get(2)?,
+                    item_id: parse_item_key(&r.get::<_, String>(3)?),
+                    item_name: r.get(4)?,
+                    art_seed: r.get(5)?,
+                    seller: r.get(6)?,
+                    reserve_bbc: format_bbc(parse_base_or_zero(&reserve_base)),
+                    reserve_base,
+                    min_increment_bps: u16::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    start_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    end_height,
+                    blocks_remaining: end_height.saturating_sub(head),
+                    extended_blocks: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+                    highest_bidder: r.get(12)?,
+                    highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
+                    highest_bid_base,
+                    status: r.get(14)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_offers(
+        &self,
+        coll_filter: Option<&str>,
+        item_filter: Option<u64>,
+        limit: i64,
+    ) -> Result<Vec<OfferDto>, rusqlite::Error> {
+        let iid = item_filter.map(item_key);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, coll_id, item_id, buyer, amount_base, expires_at, status
+             FROM offers
+             WHERE status = 'active'
+               AND (?1 IS NULL OR coll_id = ?1)
+               AND (?2 IS NULL OR item_id = ?2)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![coll_filter, iid, clamp_list_limit(Some(limit))],
+                |r| {
+                    let amount_base: String = r.get(4)?;
+                    Ok(OfferDto {
+                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                        coll_id: r.get(1)?,
+                        item_id: parse_item_key(&r.get::<_, String>(2)?),
+                        buyer: r.get(3)?,
+                        amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
+                        amount_base,
+                        expires_at: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                        status: r.get(6)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_activity(
+        &self,
+        coll_filter: Option<&str>,
+        item_filter: Option<u64>,
+        limit: i64,
+    ) -> Result<Vec<ActivityDto>, rusqlite::Error> {
+        let head = self.indexed_height();
+        let iid = item_filter.map(item_key);
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.event_type, a.coll_id, COALESCE(c.name, ''), a.item_id, COALESCE(i.name, ''), a.from_addr, a.to_addr, a.amount_base, a.royalty_base, a.block_height, a.txid
+             FROM activity a
+             LEFT JOIN collections c ON c.id = a.coll_id
+             LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
+             WHERE (?1 IS NULL OR a.coll_id = ?1)
+               AND (?2 IS NULL OR a.item_id = ?2)
+             ORDER BY a.block_height DESC, a.id DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![coll_filter, iid, limit], |r| {
+                let amount_base: String = r.get(8)?;
+                let royalty_base: String = r.get(9)?;
+                let bh = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+                Ok(ActivityDto {
+                    id: r.get(0)?,
+                    event_type: r.get(1)?,
+                    coll_id: r.get(2)?,
+                    coll_name: r.get(3)?,
+                    item_id: parse_item_key(&r.get::<_, String>(4)?),
+                    item_name: r.get(5)?,
+                    from_addr: r.get(6)?,
+                    to_addr: r.get(7)?,
+                    amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
+                    royalty_bbc: format_bbc(parse_base_or_zero(&royalty_base)),
+                    block_height: bh,
+                    confirmations: head.saturating_sub(bh).saturating_add(1),
+                    txid: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_account(&self, addr: &str) -> Result<AccountDto, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+             FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+             WHERE i.owner = ?1 ORDER BY i.minted_height DESC LIMIT ?2",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map(params![addr, MAX_LIST_LIMIT], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    parse_item_key(&r.get::<_, String>(2)?),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                    u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut owned_items = Vec::with_capacity(rows.len());
+        for (cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh) in
+            rows
+        {
+            owned_items.push(self.build_item_dto(
+                cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+            )?);
+        }
+        let active_listings: Vec<ListingDto> = self
+            .list_listings(None, MAX_LIST_LIMIT)?
+            .into_iter()
+            .filter(|l| l.seller == addr)
+            .collect();
+        let active_offers: Vec<OfferDto> = self
+            .list_offers(None, None, MAX_LIST_LIMIT)?
+            .into_iter()
+            .filter(|o| o.buyer == addr)
+            .collect();
+        let activity: Vec<ActivityDto> = self
+            .list_activity(None, None, 100)?
+            .into_iter()
+            .filter(|a| a.from_addr == addr || a.to_addr == addr)
+            .collect();
+        Ok(AccountDto {
+            address: addr.to_string(),
+            owned_items,
+            active_listings,
+            active_offers,
+            activity,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn insert_test_item(
+        &self,
+        coll_id: &str,
+        item_id: u64,
+        owner: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collections(id, creator, name, metadata_hash) VALUES(?1, ?2, 'test', '')",
+            params![coll_id, owner],
+        )?;
+        self.conn.execute(
+            "INSERT INTO items(coll_id, item_id, name, owner, creator, metadata_hash, base_owner)
+             VALUES(?1, ?2, 'test item', ?3, ?3, '', ?3)",
+            params![coll_id, item_key(item_id), owner],
+        )?;
+        Ok(())
+    }
+
+    /// Deterministic dump of every derived projection (tests compare states across reorgs).
+    #[cfg(test)]
+    pub fn projection_snapshot(&self) -> Result<String, rusqlite::Error> {
+        let mut out = String::new();
+        let mut dump = |sql: &str, tag: &str| -> Result<(), rusqlite::Error> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let cols = stmt.column_count();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                out.push_str(tag);
+                for i in 0..cols {
+                    let v: rusqlite::types::Value = r.get(i)?;
+                    out.push_str(&format!("{}|", value_text(&v)));
+                }
+                out.push('\n');
+            }
+            Ok(())
+        };
+        dump(
+            "SELECT id, coll_id, item_id, seller, price_base, status FROM listings ORDER BY id",
+            "L|",
+        )?;
+        dump(
+            "SELECT id, coll_id, item_id, seller, reserve_base, end_height, highest_bidder, highest_bid_base, status FROM auctions ORDER BY id",
+            "A|",
+        )?;
+        dump(
+            "SELECT id, coll_id, item_id, buyer, amount_base, status FROM offers ORDER BY id",
+            "O|",
+        )?;
+        dump(
+            "SELECT coll_id, item_id, owner FROM items ORDER BY coll_id, item_id",
+            "I|",
+        )?;
+        dump(
+            "SELECT event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height FROM activity ORDER BY id",
+            "X|",
+        )?;
+        Ok(out)
+    }
+
+    /// Populate deterministic demo dataset for local UI & API testing when `--demo` is enabled.
+    pub fn seed_demo_data(&self) -> Result<(), rusqlite::Error> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM collections", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(());
+        }
+        self.set_meta("indexed_height", "24850")?;
+        self.set_meta("recommended_confirmations", "120")?;
+
+        let c1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let c2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let c3 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let c4 = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        let creator1 = "a000000000000000000000000000000000000000000000000000000000000001";
+        let creator2 = "a000000000000000000000000000000000000000000000000000000000000002";
+        let alice = "b100000000000000000000000000000000000000000000000000000000000001";
+        let bob = "b200000000000000000000000000000000000000000000000000000000000002";
+        let carol = "b300000000000000000000000000000000000000000000000000000000000003";
+
+        let colls = [
+            (
+                c1,
+                creator1,
+                "Blazar Genesis Nodes",
+                "Commemorative Layer-1 node artifacts minted on BBC Module 2 with frozen SHA3-256 metadata.",
+                0i64,
+                500i64,
+                "9f1a000000000000000000000000000000000000000000000000000000000001",
+                "cobalt-prism",
+                22100i64,
+            ),
+            (
+                c2,
+                creator2,
+                "Post-Quantum Punks",
+                "1-of-1 ML-DSA-65 signed pixel collectibles secured by native BBC Module-2 ownership.",
+                0,
+                750,
+                "9f1a000000000000000000000000000000000000000000000000000000000002",
+                "cyber-violet",
+                22450,
+            ),
+            (
+                c3,
+                creator1,
+                "Lattice Relics",
+                "Geometric cryptographic sculptures with on-chain enforced creator royalties.",
+                0,
+                500,
+                "9f1a000000000000000000000000000000000000000000000000000000000003",
+                "amber-forge",
+                23100,
+            ),
+            (
+                c4,
+                creator2,
+                "Agent Keycards",
+                "Transferable identity passes for autonomous bots and agents operating on Blazar Bot Chain.",
+                0,
+                250,
+                "9f1a000000000000000000000000000000000000000000000000000000000004",
+                "emerald-grid",
+                23900,
+            ),
+        ];
+        for (id, cr, name, desc, flags, roy, mhash, seed, h) in colls {
+            self.conn.execute(
+                "INSERT INTO collections(id, creator, name, description, flags, royalty_bps, metadata_hash, art_seed, created_height)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, cr, name, desc, flags, roy, mhash, seed, h],
+            )?;
+        }
+
+        let items = [
+            (
+                c1,
+                1i64,
+                "Genesis Node #001",
+                alice,
+                creator1,
+                1i64,
+                r#"[{"trait_type":"Epoch","value":"Genesis"},{"trait_type":"Core","value":"Cobalt"},{"trait_type":"Signature","value":"ML-DSA-65"}]"#,
+                "cobalt-1",
+                22105i64,
+            ),
+            (
+                c1,
+                2,
+                "Genesis Node #002",
+                bob,
+                creator1,
+                1,
+                r#"[{"trait_type":"Epoch","value":"Genesis"},{"trait_type":"Core","value":"Obsidian"},{"trait_type":"Signature","value":"ML-DSA-65"}]"#,
+                "cobalt-2",
+                22110,
+            ),
+            (
+                c1,
+                3,
+                "Genesis Node #003",
+                carol,
+                creator1,
+                1,
+                r#"[{"trait_type":"Epoch","value":"Genesis"},{"trait_type":"Core","value":"Solar"},{"trait_type":"Signature","value":"ML-DSA-65"}]"#,
+                "cobalt-3",
+                22120,
+            ),
+            (
+                c2,
+                101,
+                "PQ Punk #101",
+                alice,
+                creator2,
+                1,
+                r#"[{"trait_type":"Visor","value":"SHA3 Laser"},{"trait_type":"Background","value":"Deep Space"}]"#,
+                "violet-1",
+                22460,
+            ),
+            (
+                c2,
+                102,
+                "PQ Punk #102",
+                bob,
+                creator2,
+                1,
+                r#"[{"trait_type":"Visor","value":"Lattice Glass"},{"trait_type":"Background","value":"Nebula"}]"#,
+                "violet-2",
+                22475,
+            ),
+            (
+                c2,
+                103,
+                "PQ Punk #103",
+                carol,
+                creator2,
+                0,
+                r#"[{"trait_type":"Visor","value":"Matrix HUD"},{"trait_type":"Background","value":"Midnight"}]"#,
+                "violet-3",
+                22510,
+            ),
+            (
+                c3,
+                7,
+                "Lattice Relic VII",
+                alice,
+                creator1,
+                1,
+                r#"[{"trait_type":"Material","value":"Titanium"},{"trait_type":"Symmetry","value":"Octahedral"}]"#,
+                "amber-1",
+                23120,
+            ),
+            (
+                c3,
+                8,
+                "Lattice Relic VIII",
+                bob,
+                creator1,
+                1,
+                r#"[{"trait_type":"Material","value":"Gold Mesh"},{"trait_type":"Symmetry","value":"Icosahedral"}]"#,
+                "amber-2",
+                23150,
+            ),
+            (
+                c3,
+                9,
+                "Lattice Relic IX",
+                carol,
+                creator1,
+                1,
+                r#"[{"trait_type":"Material","value":"Basalt"},{"trait_type":"Symmetry","value":"Cubic"}]"#,
+                "amber-3",
+                23200,
+            ),
+            (
+                c4,
+                1,
+                "Agent Keycard #01",
+                alice,
+                creator2,
+                1,
+                r#"[{"trait_type":"Clearance","value":"Operator"},{"trait_type":"Protocol","value":"BBC-M2"}]"#,
+                "emerald-1",
+                23910,
+            ),
+            (
+                c4,
+                2,
+                "Agent Keycard #02",
+                bob,
+                creator2,
+                1,
+                r#"[{"trait_type":"Clearance","value":"Relayer"},{"trait_type":"Protocol","value":"BBC-M2"}]"#,
+                "emerald-2",
+                23920,
+            ),
+            (
+                c4,
+                3,
+                "Agent Keycard #03",
+                carol,
+                creator2,
+                0,
+                r#"[{"trait_type":"Clearance","value":"Indexer"},{"trait_type":"Protocol","value":"BBC-M2"}]"#,
+                "emerald-3",
+                23940,
+            ),
+        ];
+        for (cid, iid, name, owner, cr, frozen, traits, seed, h) in items {
+            let mhash = format!(
+                "{:0>64x}",
+                u64::try_from(h).unwrap_or(1).saturating_mul(997)
+            );
+            self.conn.execute(
+                "INSERT INTO items(coll_id, item_id, name, owner, creator, supply, metadata_hash, frozen, traits_json, art_seed, minted_height, base_owner)
+                 VALUES(?1, ?2, ?3, ?4, ?5, '1', ?6, ?7, ?8, ?9, ?10, ?4)",
+                params![cid, iid, name, owner, cr, mhash, frozen, traits, seed, h],
+            )?;
+        }
+
+        // Fixed-price listings
+        let listings = [
+            (
+                1i64,
+                c1,
+                1i64,
+                alice,
+                (12u128.saturating_mul(ONE_BBC)).to_string(),
+                24600i64,
+            ),
+            (
+                2,
+                c1,
+                3,
+                carol,
+                (18u128.saturating_mul(ONE_BBC)).to_string(),
+                24620,
+            ),
+            (
+                3,
+                c2,
+                102,
+                bob,
+                (6u128.saturating_mul(ONE_BBC)).to_string(),
+                24650,
+            ),
+            (
+                4,
+                c2,
+                103,
+                carol,
+                (9u128.saturating_mul(ONE_BBC)).to_string(),
+                24700,
+            ),
+            (
+                5,
+                c3,
+                8,
+                bob,
+                (25u128.saturating_mul(ONE_BBC)).to_string(),
+                24710,
+            ),
+            (
+                6,
+                c4,
+                1,
+                alice,
+                (3u128.saturating_mul(ONE_BBC)).to_string(),
+                24750,
+            ),
+            (
+                7,
+                c4,
+                3,
+                carol,
+                (4u128.saturating_mul(ONE_BBC)).to_string(),
+                24810,
+            ),
+        ];
+        for (id, cid, iid, seller, price, h) in listings {
+            self.conn.execute(
+                "INSERT INTO listings(id, coll_id, item_id, seller, price_base, status, created_height)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)",
+                params![id, cid, iid, seller, price, h],
+            )?;
+        }
+
+        // Live English auctions (ending soon relative to indexed_height 24850)
+        let auctions = [
+            (
+                1i64,
+                c1,
+                2i64,
+                bob,
+                (10u128.saturating_mul(ONE_BBC)).to_string(),
+                500i64,
+                24700i64,
+                24886i64,
+                alice,
+                (14u128.saturating_mul(ONE_BBC)).to_string(),
+            ),
+            (
+                2,
+                c2,
+                101,
+                alice,
+                (5u128.saturating_mul(ONE_BBC)).to_string(),
+                500,
+                24720,
+                24910,
+                carol,
+                (8u128.saturating_mul(ONE_BBC)).to_string(),
+            ),
+            (
+                3,
+                c3,
+                7,
+                alice,
+                (20u128.saturating_mul(ONE_BBC)).to_string(),
+                500,
+                24750,
+                24960,
+                bob,
+                (22u128.saturating_mul(ONE_BBC)).to_string(),
+            ),
+            (
+                4,
+                c4,
+                2,
+                bob,
+                (2u128.saturating_mul(ONE_BBC)).to_string(),
+                500,
+                24800,
+                25040,
+                "",
+                "0".to_string(),
+            ),
+        ];
+        for (id, cid, iid, seller, res, inc, sh, eh, hb, hbid) in auctions {
+            self.conn.execute(
+                "INSERT INTO auctions(id, coll_id, item_id, seller, reserve_base, min_increment_bps, start_height, end_height, highest_bidder, highest_bid_base, status, created_height)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?7)",
+                params![id, cid, iid, seller, res, inc, sh, eh, hb, hbid],
+            )?;
+        }
+
+        // Escrowed buy offers
+        let offers = [
+            (
+                1i64,
+                c1,
+                1i64,
+                bob,
+                (10u128.saturating_mul(ONE_BBC)).to_string(),
+                25500i64,
+            ),
+            (
+                2,
+                c1,
+                1,
+                carol,
+                (11u128.saturating_mul(ONE_BBC)).to_string(),
+                25600,
+            ),
+            (
+                3,
+                c2,
+                102,
+                alice,
+                (5u128.saturating_mul(ONE_BBC)).to_string(),
+                25400,
+            ),
+            (
+                4,
+                c3,
+                9,
+                bob,
+                (15u128.saturating_mul(ONE_BBC)).to_string(),
+                25800,
+            ),
+        ];
+        for (id, cid, iid, buyer, amt, exp) in offers {
+            self.conn.execute(
+                "INSERT INTO offers(id, coll_id, item_id, buyer, amount_base, expires_at, status, created_height)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'active', 24800)",
+                params![id, cid, iid, buyer, amt, exp],
+            )?;
+        }
+
+        // Historical activity
+        let acts = [
+            (
+                "Sale",
+                c1,
+                1i64,
+                creator1,
+                alice,
+                10u128,
+                5u128,
+                24410i64,
+                "tx_demo_sale_01",
+            ),
+            (
+                "AuctionSale",
+                c2,
+                101,
+                creator2,
+                alice,
+                7,
+                5,
+                24480,
+                "tx_demo_auction_02",
+            ),
+            (
+                "Sale",
+                c3,
+                7,
+                creator1,
+                alice,
+                19,
+                9,
+                24520,
+                "tx_demo_sale_03",
+            ),
+            (
+                "OfferSale",
+                c4,
+                1,
+                creator2,
+                alice,
+                3,
+                1,
+                24590,
+                "tx_demo_offer_04",
+            ),
+            ("Listing", c1, 1, alice, "", 12, 0, 24600, "tx_demo_list_05"),
+            ("Bid", c1, 2, alice, "", 14, 0, 24820, "tx_demo_bid_06"),
+            ("Bid", c2, 101, carol, "", 8, 0, 24835, "tx_demo_bid_07"),
+            ("Offer", c1, 1, carol, "", 11, 0, 24840, "tx_demo_offer_08"),
+        ];
+        for (ev, cid, iid, from, to, amt_bbc, roy_tenths, h, txid) in acts {
+            let amt = amt_bbc.saturating_mul(ONE_BBC).to_string();
+            let roy = roy_tenths.saturating_mul(ONE_BBC / 10).to_string();
+            self.conn.execute(
+                "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, royalty_base, block_height, txid)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![ev, cid, iid, from, to, amt, roy, h, txid],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn value_text(v: &rusqlite::types::Value) -> String {
+    match v {
+        rusqlite::types::Value::Null => "null".to_string(),
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Real(f) => f.to_string(),
+        rusqlite::types::Value::Text(t) => t.clone(),
+        rusqlite::types::Value::Blob(b) => hex::encode(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::MarketEvent;
+
+    fn coll() -> String {
+        hex::encode([0xc1; 32])
+    }
+
+    #[test]
+    fn l3_new_listing_or_auction_supersedes_prior_rows_for_item() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let mk_listing = |id: u64| MarketEvent::ListingCreated {
+            listing_id: id,
+            seller: hex::encode([0xa1; 32]),
+            coll_id: c.clone(),
+            item_id: 7,
+            price_base: "5000000000000000".to_string(),
+        };
+        assert!(db.apply_market_event(&mk_listing(1), 10, "t1").is_ok());
+        assert!(db.apply_market_event(&mk_listing(2), 11, "t2").is_ok());
+        let snap = db.projection_snapshot().unwrap_or_default();
+        assert!(
+            snap.lines()
+                .any(|l| l.starts_with("L|1|") && l.ends_with("|superseded|")),
+            "{snap}"
+        );
+        assert!(
+            snap.lines()
+                .any(|l| l.starts_with("L|2|") && l.ends_with("|pending|")),
+            "{snap}"
+        );
+
+        let mk_auction = |id: u64| MarketEvent::AuctionCreated {
+            auction_id: id,
+            seller: hex::encode([0xa1; 32]),
+            coll_id: c.clone(),
+            item_id: 8,
+            reserve_base: "5000000000000000".to_string(),
+            min_increment_bps: 500,
+            start_height: 10,
+            end_height: 100,
+        };
+        assert!(db.apply_market_event(&mk_auction(1), 12, "t3").is_ok());
+        assert!(db.apply_market_event(&mk_auction(2), 13, "t4").is_ok());
+        let snap = db.projection_snapshot().unwrap_or_default();
+        assert!(
+            snap.lines()
+                .any(|l| l.starts_with("A|1|") && l.ends_with("|superseded|")),
+            "{snap}"
+        );
+        assert!(
+            snap.lines()
+                .any(|l| l.starts_with("A|2|") && l.ends_with("|pending|")),
+            "{snap}"
+        );
+    }
+
+    #[test]
+    fn l6_item_id_above_i64_max_is_lossless() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let big = u64::MAX;
+        assert!(
+            db.insert_test_item(&c, big, &hex::encode([0xa1; 32]))
+                .is_ok()
+        );
+        assert!(db.insert_test_item(&c, 0, &hex::encode([0xa2; 32])).is_ok());
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::ListingCreated {
+                    listing_id: 1,
+                    seller: hex::encode([0xa1; 32]),
+                    coll_id: c.clone(),
+                    item_id: big,
+                    price_base: "5000000000000000".to_string(),
+                },
+                10,
+                "t1",
+            )
+            .is_ok()
+        );
+        let item = db.get_item(&c, big).ok().flatten();
+        assert_eq!(item.as_ref().map(|d| d.item.item_id), Some(big));
+        assert!(
+            item.and_then(|d| d.item.listing)
+                .is_some_and(|l| l.item_id == big)
+        );
+        let zero = db.get_item(&c, 0).ok().flatten();
+        assert!(zero.is_some_and(|d| d.item.listing.is_none()));
+        let offers = db.list_listings(Some(&c), 10).unwrap_or_default();
+        assert_eq!(offers.first().map(|l| l.item_id), Some(big));
+    }
+
+    #[test]
+    fn l5_list_limits_are_clamped() {
+        assert_eq!(clamp_list_limit(None), 100);
+        assert_eq!(clamp_list_limit(Some(0)), 1);
+        assert_eq!(clamp_list_limit(Some(-5)), 1);
+        assert_eq!(clamp_list_limit(Some(10_000)), 500);
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        assert_eq!(db.list_listings(None, 3).map(|v| v.len()).ok(), Some(3));
+        assert_eq!(db.list_auctions(None, 2).map(|v| v.len()).ok(), Some(2));
+        assert_eq!(db.list_collections(1).map(|v| v.len()).ok(), Some(1));
+    }
+    fn listing_status(db: &Db, id: u64) -> Option<String> {
+        db.conn
+            .query_row(
+                "SELECT status FROM listings WHERE id = ?1",
+                params![i64::try_from(id).unwrap_or(0)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn auction_status(db: &Db, id: u64) -> Option<String> {
+        db.conn
+            .query_row(
+                "SELECT status FROM auctions WHERE id = ?1",
+                params![i64::try_from(id).unwrap_or(0)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    fn mk_listing(c: &str, id: u64, item: u64) -> MarketEvent {
+        MarketEvent::ListingCreated {
+            listing_id: id,
+            seller: hex::encode([0xa1; 32]),
+            coll_id: c.to_string(),
+            item_id: item,
+            price_base: "5000000000000000".to_string(),
+        }
+    }
+
+    fn mk_auction(c: &str, id: u64, item: u64) -> MarketEvent {
+        MarketEvent::AuctionCreated {
+            auction_id: id,
+            seller: hex::encode([0xa1; 32]),
+            coll_id: c.to_string(),
+            item_id: item,
+            reserve_base: "5000000000000000".to_string(),
+            min_increment_bps: 500,
+            start_height: 10,
+            end_height: 100,
+        }
+    }
+
+    #[test]
+    fn n2_superseding_crosses_listings_and_auctions_and_created_is_pending() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        // Listing then auction on the same item: the listing is superseded.
+        assert!(
+            db.apply_market_event(&mk_listing(&c, 1, 7), 10, "t1")
+                .is_ok()
+        );
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("pending"));
+        assert!(
+            db.apply_market_event(&mk_auction(&c, 1, 7), 11, "t2")
+                .is_ok()
+        );
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("superseded"));
+        assert_eq!(auction_status(&db, 1).as_deref(), Some("pending"));
+        // Auction then listing on another item: the auction is superseded.
+        assert!(
+            db.apply_market_event(&mk_auction(&c, 2, 8), 12, "t3")
+                .is_ok()
+        );
+        assert!(
+            db.apply_market_event(&MarketEvent::AuctionActivated { auction_id: 2 }, 13, "t4")
+                .is_ok()
+        );
+        assert_eq!(auction_status(&db, 2).as_deref(), Some("active"));
+        assert!(
+            db.apply_market_event(&mk_listing(&c, 2, 8), 14, "t5")
+                .is_ok()
+        );
+        assert_eq!(auction_status(&db, 2).as_deref(), Some("superseded"));
+        assert_eq!(listing_status(&db, 2).as_deref(), Some("pending"));
+        // Activation moves pending -> active; a late activation never revives a superseded row.
+        assert!(
+            db.apply_market_event(&MarketEvent::ListingActivated { listing_id: 2 }, 15, "t6")
+                .is_ok()
+        );
+        assert_eq!(listing_status(&db, 2).as_deref(), Some("active"));
+        assert!(
+            db.apply_market_event(&MarketEvent::ListingActivated { listing_id: 1 }, 16, "t7")
+                .is_ok()
+        );
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("superseded"));
+        // A different item is untouched by superseding.
+        assert!(
+            db.apply_market_event(&mk_listing(&c, 3, 9), 17, "t8")
+                .is_ok()
+        );
+        assert!(
+            db.apply_market_event(&mk_auction(&c, 3, 10), 18, "t9")
+                .is_ok()
+        );
+        assert_eq!(listing_status(&db, 3).as_deref(), Some("pending"));
+        // Pending and active rows are both listed by the API queries.
+        let listed = db.list_listings(None, 10).unwrap_or_default();
+        assert!(listed.iter().any(|l| l.id == 2 && l.status == "active"));
+        assert!(listed.iter().any(|l| l.id == 3 && l.status == "pending"));
+        assert!(!listed.iter().any(|l| l.id == 1));
+    }
+
+    #[test]
+    fn n4_get_collection_finds_collections_beyond_first_500() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        for i in 0..505u32 {
+            let id = format!("{i:064x}");
+            assert!(
+                db.conn
+                    .execute(
+                        "INSERT INTO collections(id, creator, name, metadata_hash, created_height)
+                         VALUES(?1, '', ?2, '', ?3)",
+                        params![id, format!("c{i}"), i64::from(i)],
+                    )
+                    .is_ok()
+            );
+        }
+        let last = format!("{:064x}", 504u32);
+        let got = db.get_collection(&last).ok().flatten();
+        assert_eq!(got.map(|d| d.collection.name), Some("c504".to_string()));
+        assert!(db.get_collection("missing").ok().flatten().is_none());
+    }
+
+    #[test]
+    fn n1_market_events_create_placeholder_collection_and_item_rows() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let seller = hex::encode([0xa1; 32]);
+        assert!(
+            db.apply_market_event(&mk_listing(&c, 1, 7), 10, "t1")
+                .is_ok()
+        );
+        let colls = db.list_collections(10).unwrap_or_default();
+        assert_eq!(colls.len(), 1);
+        assert!(
+            colls
+                .first()
+                .is_some_and(|x| x.id == c && x.name.starts_with("Collection "))
+        );
+        let item = db.get_item(&c, 7).ok().flatten();
+        assert_eq!(
+            item.as_ref().map(|d| d.item.owner.clone()),
+            Some(seller.clone())
+        );
+        assert!(
+            item.as_ref()
+                .and_then(|d| d.item.listing.as_ref())
+                .is_some_and(|l| l.status == "pending")
+        );
+        // Sale moves ownership to the buyer.
+        let buyer = hex::encode([0xb1; 32]);
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::ItemSold {
+                    listing_id: 1,
+                    seller: seller.clone(),
+                    buyer: buyer.clone(),
+                    coll_id: c.clone(),
+                    item_id: 7,
+                    price_base: "5000000000000000".to_string(),
+                    royalty_base: "0".to_string(),
+                    fee_base: "0".to_string(),
+                    creator: hex::encode([0xcc; 32]),
+                },
+                11,
+                "t2",
+            )
+            .is_ok()
+        );
+        let item = db.get_item(&c, 7).ok().flatten();
+        assert_eq!(item.map(|d| d.item.owner), Some(buyer));
+        let colls = db.list_collections(10).unwrap_or_default();
+        assert_eq!(
+            colls.first().map(|x| x.creator.clone()),
+            Some(hex::encode([0xcc; 32]))
+        );
+    }
+}

@@ -1,0 +1,21 @@
+# Rust build artifacts
+target/
+**/target/
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+
+# Temporary files
+tmp/
+.DS_Store

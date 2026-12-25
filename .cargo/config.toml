@@ -1,0 +1,7 @@
+# AS-104 / P-8: every contract module must declare a memory maximum (the VM rejects a
+# memory without one, and the flag changes the code hash). 4 MiB = 64 pages.
+# NOTE: an exported RUSTFLAGS env var replaces this table. dex/build.rs therefore passes
+# the same link argument itself, so the DEX can never be built without it, and
+# scripts/build-contracts.sh --check fails on a wasm with no declared maximum.
+[target.wasm32v1-none]
+rustflags = ["-C", "link-arg=--max-memory=4194304"]

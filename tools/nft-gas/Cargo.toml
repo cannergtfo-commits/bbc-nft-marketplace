@@ -1,0 +1,11 @@
+[package]
+name = "nft-gas"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bbc-vm = { path = "../../../blazar-bot-chain/crates/bbc-vm" }
+bbc-types = { path = "../../../blazar-bot-chain/crates/bbc-types" }
+
+[workspace]

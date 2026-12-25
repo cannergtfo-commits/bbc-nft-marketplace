@@ -1,0 +1,800 @@
+"use strict";
+
+const state = {
+  health: null,
+  stats: null,
+  collections: [],
+  listings: [],
+  auctions: [],
+  activity: [],
+  walletAddress: localStorage.getItem("bbc_wallet_addr") || "",
+  searchQuery: "",
+};
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function shortHex(h) {
+  const s = String(h || "");
+  if (s.length <= 14) return s;
+  return s.slice(0, 8) + "..." + s.slice(-6);
+}
+
+function blocksToEta(blocks) {
+  const mins = Math.max(0, Math.round((Number(blocks) * 30) / 60));
+  if (mins < 60) return mins + "m (" + blocks + " blk)";
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return hrs + "h " + rem + "m (" + blocks + " blk)";
+}
+
+function bbcToBase(bbcStr) {
+  const raw = String(bbcStr || "0").trim();
+  if (!/^\d+(\.\d{0,18})?$/.test(raw)) return null;
+  const parts = raw.split(".");
+  const whole = BigInt(parts[0] || "0");
+  const fracStr = (parts[1] || "").padEnd(18, "0").slice(0, 18);
+  const frac = BigInt(fracStr || "0");
+  return (whole * 1000000000000000000n + frac).toString();
+}
+
+function makeArtDataUri(seed, label) {
+  let h = 2166136261;
+  const s = String(seed || "bbc");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const palettes = [
+    ["#0f2c59", "#2081e2", "#6ec1ff"],
+    ["#231942", "#6f42c1", "#be95c4"],
+    ["#3b1f0b", "#d97706", "#fcd34d"],
+    ["#063a2b", "#10b981", "#6ee7b7"],
+    ["#1e293b", "#38bdf8", "#818cf8"],
+  ];
+  const p = palettes[Math.abs(h) % palettes.length];
+  const r1 = 40 + (Math.abs(h >> 4) % 90);
+  const r2 = 30 + (Math.abs(h >> 8) % 70);
+  const safeLabel = String(label || "BBC").replace(/[<>&"']/g, "").slice(0, 18);
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">' +
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0%" stop-color="' + p[0] + '"/>' +
+    '<stop offset="55%" stop-color="' + p[1] + '"/>' +
+    '<stop offset="100%" stop-color="' + p[2] + '"/>' +
+    "</linearGradient></defs>" +
+    '<rect width="400" height="400" fill="url(#g)"/>' +
+    '<circle cx="140" cy="145" r="' + r1 + '" fill="#ffffff" fill-opacity="0.14"/>' +
+    '<polygon points="200,70 310,200 200,330 90,200" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4"/>' +
+    '<circle cx="265" cy="255" r="' + r2 + '" fill="#04111d" fill-opacity="0.22"/>' +
+    '<text x="24" y="366" fill="#ffffff" fill-opacity="0.92" font-family="ui-monospace,monospace" font-size="18" font-weight="700">' +
+    safeLabel +
+    "</text></svg>";
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+}
+
+async function apiGet(path) {
+  const res = await fetch(path);
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+
+async function apiPost(path, payload) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data;
+}
+
+function openModal(title, html) {
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").innerHTML = html;
+  document.getElementById("modal-backdrop").classList.remove("hidden");
+}
+
+function closeModal() {
+  document.getElementById("modal-backdrop").classList.add("hidden");
+}
+
+function showTxPayloadModal(title, encoded) {
+  const jsonText = JSON.stringify(encoded, null, 2);
+  openModal(
+    title,
+    '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
+      esc(encoded.note || "Unsigned BBC transaction payload") +
+      "</p>" +
+      '<pre class="code-block" id="tx-json-pre">' + esc(jsonText) + "</pre>" +
+      '<div style="display:flex;gap:10px;margin-top:14px">' +
+      '<button class="btn-primary" id="copy-tx-btn">Copy Payload JSON</button>' +
+      '<button class="btn-secondary" id="close-tx-btn">Done</button>' +
+      "</div>"
+  );
+  document.getElementById("copy-tx-btn").onclick = () => {
+    navigator.clipboard.writeText(jsonText);
+    document.getElementById("copy-tx-btn").textContent = "Copied!";
+  };
+  document.getElementById("close-tx-btn").onclick = closeModal;
+}
+
+function updateWalletButton() {
+  const btn = document.getElementById("wallet-btn");
+  btn.textContent = state.walletAddress
+    ? shortHex(state.walletAddress)
+    : "Connect Address";
+}
+
+function openWalletModal() {
+  openModal(
+    "Connect BBC Address",
+    '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
+      "Paste your 32-byte hex BBC address to view your holdings, listings, and prefill unsigned payloads. Blazar Bazaar never asks for private keys or seed phrases." +
+      "</p>" +
+      '<div class="field"><label>BBC Address (64 hex chars)</label>' +
+      '<input id="wallet-addr-input" class="mono" value="' + esc(state.walletAddress) + '" placeholder="b10000...0001" />' +
+      "</div>" +
+      '<div style="display:flex;gap:10px;margin-top:14px">' +
+      '<button class="btn-primary" id="save-wallet-btn">Save Address</button>' +
+      '<button class="btn-secondary" id="view-account-btn">View My Profile</button>' +
+      '<button class="btn-secondary" id="clear-wallet-btn">Disconnect</button>' +
+      "</div>"
+  );
+  document.getElementById("save-wallet-btn").onclick = () => {
+    const val = document.getElementById("wallet-addr-input").value.trim();
+    state.walletAddress = val;
+    localStorage.setItem("bbc_wallet_addr", val);
+    updateWalletButton();
+    closeModal();
+  };
+  document.getElementById("view-account-btn").onclick = () => {
+    const val = document.getElementById("wallet-addr-input").value.trim();
+    if (val) {
+      state.walletAddress = val;
+      localStorage.setItem("bbc_wallet_addr", val);
+      updateWalletButton();
+      closeModal();
+      location.hash = "#account/" + encodeURIComponent(val);
+    }
+  };
+  document.getElementById("clear-wallet-btn").onclick = () => {
+    state.walletAddress = "";
+    localStorage.removeItem("bbc_wallet_addr");
+    updateWalletButton();
+    closeModal();
+  };
+}
+
+function setActiveNav(key) {
+  document.querySelectorAll(".nav-links a").forEach((a) => {
+    a.classList.toggle("active", a.dataset.nav === key);
+  });
+}
+
+function renderNftCard(item) {
+  const art = makeArtDataUri(item.art_seed, item.item_name || item.name);
+  const isPending = item.status === "pending";
+  const badge = isPending
+    ? '<span class="badge-overlay">Pending deposit</span>'
+    : item.blocks_remaining !== undefined
+    ? '<span class="badge-overlay auction">Ends in ' + esc(blocksToEta(item.blocks_remaining)) + "</span>"
+    : '<span class="badge-overlay">Buy Now</span>';
+  const priceLabel = item.blocks_remaining !== undefined
+    ? (Number(item.highest_bid_base || 0) > 0
+        ? "Bid " + esc(item.highest_bid_bbc) + " BBC"
+        : "Reserve " + esc(item.reserve_bbc) + " BBC")
+    : esc(item.price_bbc) + " BBC";
+  const actionTag = isPending ? "Awaiting NFT deposit" : item.blocks_remaining !== undefined ? "Place Bid" : "Buy Now";
+  return (
+    '<div class="nft-card" data-href="#item/' + esc(item.coll_id) + "/" + esc(item.item_id) + '">' +
+    '<div class="nft-art">' + badge + '<img src="' + art + '" alt="' + esc(item.item_name || item.name) + '" /></div>' +
+    '<div class="nft-body">' +
+    '<div class="nft-coll">' + esc(item.coll_name) + "</div>" +
+    '<div class="nft-title">' + esc(item.item_name || item.name) + "</div>" +
+    '<div class="nft-meta"><span class="price-tag">' + priceLabel + '</span><span style="color:var(--accent);font-weight:600">' + actionTag + "</span></div>" +
+    "</div></div>"
+  );
+}
+
+function bindCardClicks(root) {
+  root.querySelectorAll("[data-href]").forEach((el) => {
+    el.onclick = () => {
+      location.hash = el.dataset.href;
+    };
+  });
+}
+
+async function renderExplore() {
+  setActiveNav("explore");
+  const app = document.getElementById("app");
+  const q = state.searchQuery.toLowerCase();
+  const filteredColls = state.collections.filter(
+    (c) => !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
+  );
+  const filteredListings = state.listings.filter(
+    (l) => !q || l.item_name.toLowerCase().includes(q) || l.coll_name.toLowerCase().includes(q)
+  );
+  const filteredAuctions = state.auctions.filter(
+    (a) => !q || a.item_name.toLowerCase().includes(q) || a.coll_name.toLowerCase().includes(q)
+  );
+
+  const st = state.stats || {};
+  app.innerHTML =
+    '<section class="hero">' +
+    "<div>" +
+    "<h1>Discover, collect, and auction native Blazar Bot Chain NFTs</h1>" +
+    "<p>Built directly on BBC Layer-1 Module-2 NFTs with a non-custodial WASM contract for timed English auctions, escrowed buy offers, and on-chain enforced creator royalties at 0% protocol fee.</p>" +
+    '<div class="hero-actions">' +
+    '<a href="#auctions" class="btn-primary">Live Auctions</a>' +
+    '<a href="#create" class="btn-secondary">Create Collection / Mint</a>' +
+    '<a href="#agents" class="btn-secondary">Agent &amp; Bot API</a>' +
+    "</div>" +
+    "</div>" +
+    '<div class="stats-grid">' +
+    '<div class="stat-box"><div class="label">Collections</div><div class="val">' + esc(st.collections_count ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Active Listings</div><div class="val">' + esc(st.active_listings ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Live Auctions</div><div class="val">' + esc(st.active_auctions ?? 0) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Protocol Fee</div><div class="val">0%</div></div>' +
+    "</div>" +
+    "</section>" +
+
+    '<div class="section-head"><h2>Ending Soon Auctions</h2><a href="#auctions">View all auctions →</a></div>' +
+    '<div class="card-grid">' +
+    (filteredAuctions.length ? filteredAuctions.slice(0, 4).map(renderNftCard).join("") : '<div class="loading-box">No active auctions match.</div>') +
+    "</div>" +
+
+    '<div class="section-head"><h2>Top Collections</h2></div>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+    "<th>#</th><th>Collection</th><th>Floor</th><th>Volume</th><th>Sales</th><th>Items</th><th>Owners</th><th>Enforced Royalty</th>" +
+    "</tr></thead><tbody>" +
+    filteredColls.map((c, idx) =>
+      '<tr class="clickable" data-href="#collection/' + esc(c.id) + '">' +
+      "<td>" + (idx + 1) + "</td>" +
+      '<td><strong>' + esc(c.name) + '</strong><div class="mono" style="color:var(--text-muted)">' + esc(shortHex(c.id)) + "</div></td>" +
+      "<td>" + (c.floor_bbc ? esc(c.floor_bbc) + " BBC" : "—") + "</td>" +
+      "<td>" + esc(c.volume_bbc) + " BBC</td>" +
+      "<td>" + esc(c.sales_count) + "</td>" +
+      "<td>" + esc(c.items_count) + "</td>" +
+      "<td>" + esc(c.owners_count) + "</td>" +
+      "<td>" + esc((c.enforced_royalty_bps / 100).toFixed(2)) + "%</td>" +
+      "</tr>"
+    ).join("") +
+    "</tbody></table></div>" +
+
+    '<div class="section-head"><h2>Latest Fixed-Price Listings</h2></div>' +
+    '<div class="card-grid">' +
+    (filteredListings.length ? filteredListings.map(renderNftCard).join("") : '<div class="loading-box">No listings match.</div>') +
+    "</div>";
+
+  bindCardClicks(app);
+}
+
+async function renderAuctions() {
+  setActiveNav("auctions");
+  const app = document.getElementById("app");
+  app.innerHTML =
+    '<div class="section-head"><h2>Live Timed English Auctions</h2><span class="pill">Anti-sniping: +10 blocks in final 10 blocks (cap +120)</span></div>' +
+    '<div class="card-grid">' +
+    (state.auctions.length ? state.auctions.map(renderNftCard).join("") : '<div class="loading-box">No live auctions yet.</div>') +
+    "</div>";
+  bindCardClicks(app);
+}
+
+async function renderCollection(collId) {
+  setActiveNav("explore");
+  const app = document.getElementById("app");
+  app.innerHTML = '<div class="loading-box">Loading collection...</div>';
+  const data = await apiGet("/api/v1/collections/" + encodeURIComponent(collId));
+  const c = data.collection;
+  const allItems = data.items || [];
+
+  // Collect distinct traits
+  const traitValues = new Set();
+  allItems.forEach((it) => {
+    (it.traits || []).forEach((t) => traitValues.add(t.trait_type + ": " + t.value));
+  });
+
+  function drawItems() {
+    const status = document.querySelector('input[name="f-status"]:checked')?.value || "all";
+    const maxBbc = parseFloat(document.getElementById("f-max-bbc")?.value || "");
+    const trait = document.getElementById("f-trait")?.value || "";
+    const sort = document.getElementById("f-sort")?.value || "id";
+
+    let list = allItems.filter((it) => {
+      if (status === "buy" && !it.listing) return false;
+      if (status === "auction" && !it.auction) return false;
+      if (!Number.isNaN(maxBbc)) {
+        const p = it.listing ? parseFloat(it.listing.price_bbc) : it.auction ? parseFloat(it.auction.highest_bid_bbc || it.auction.reserve_bbc) : Infinity;
+        if (p > maxBbc) return false;
+      }
+      if (trait) {
+        const has = (it.traits || []).some((t) => t.trait_type + ": " + t.value === trait);
+        if (!has) return false;
+      }
+      return true;
+    });
+
+    if (sort === "price_asc") {
+      list.sort((a, b) => (parseFloat(a.listing?.price_bbc || "999999999") - parseFloat(b.listing?.price_bbc || "999999999")));
+    } else if (sort === "price_desc") {
+      list.sort((a, b) => (parseFloat(b.listing?.price_bbc || "0") - parseFloat(a.listing?.price_bbc || "0")));
+    }
+
+    const grid = document.getElementById("coll-items-grid");
+    grid.innerHTML = list.length
+      ? list.map((it) => {
+          const cardObj = it.auction
+            ? { ...it.auction, art_seed: it.art_seed, item_name: it.name, coll_name: c.name }
+            : it.listing
+            ? { ...it.listing, art_seed: it.art_seed, item_name: it.name, coll_name: c.name }
+            : { coll_id: it.coll_id, coll_name: c.name, item_id: it.item_id, item_name: it.name, art_seed: it.art_seed, price_bbc: "Unlisted" };
+          return renderNftCard(cardObj);
+        }).join("")
+      : '<div class="loading-box">No items match the current filters.</div>';
+    bindCardClicks(grid);
+  }
+
+  app.innerHTML =
+    '<div class="coll-banner">' +
+    '<div class="coll-banner-art"></div>' +
+    '<div class="coll-banner-body">' +
+    "<div>" +
+    '<h1 style="margin:0 0 6px">' + esc(c.name) + "</h1>" +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+    '<button class="coll-id-pill mono" id="copy-coll-id" title="Copy Collection ID">ID: ' + esc(shortHex(c.id)) + " ⧉</button>" +
+    '<span class="pill">Creator: ' + esc(shortHex(c.creator)) + "</span>" +
+    '<span class="pill ok">Enforced Royalty: ' + esc((c.enforced_royalty_bps / 100).toFixed(2)) + "%</span>" +
+    "</div>" +
+    '<p style="margin:0;color:var(--text-muted);max-width:65ch">' + esc(c.description) + "</p>" +
+    "</div>" +
+    '<div class="coll-stats">' +
+    "<div><strong>" + esc(c.items_count) + "</strong><span>Items</span></div>" +
+    "<div><strong>" + esc(c.owners_count) + "</strong><span>Owners</span></div>" +
+    "<div><strong>" + (c.floor_bbc ? esc(c.floor_bbc) + " BBC" : "—") + "</strong><span>Floor</span></div>" +
+    "<div><strong>" + esc(c.volume_bbc) + " BBC</strong><span>Volume</span></div>" +
+    "</div>" +
+    "</div></div>" +
+
+    '<div class="collection-layout">' +
+    '<aside class="sidebar">' +
+    '<div class="filter-group"><h4>Status</h4>' +
+    '<label><input type="radio" name="f-status" value="all" checked /> All Items</label>' +
+    '<label><input type="radio" name="f-status" value="buy" /> Buy Now</label>' +
+    '<label><input type="radio" name="f-status" value="auction" /> On Auction</label>' +
+    "</div>" +
+    '<div class="filter-group"><h4>Max Amount (BBC)</h4>' +
+    '<input type="number" id="f-max-bbc" min="0" step="0.1" placeholder="e.g. 20" />' +
+    "</div>" +
+    '<div class="filter-group"><h4>Traits</h4>' +
+    '<select id="f-trait"><option value="">All Traits</option>' +
+    Array.from(traitValues).map((t) => '<option value="' + esc(t) + '">' + esc(t) + "</option>").join("") +
+    "</select></div>" +
+    '<div class="filter-group"><h4>Sort</h4>' +
+    '<select id="f-sort"><option value="id">Item ID</option><option value="price_asc">Low to High</option><option value="price_desc">High to Low</option></select>' +
+    "</div>" +
+    "</aside>" +
+    '<div class="card-grid" id="coll-items-grid" style="grid-template-columns:repeat(3,1fr)"></div>' +
+    "</div>";
+
+  document.getElementById("copy-coll-id").onclick = () => {
+    navigator.clipboard.writeText(c.id);
+    document.getElementById("copy-coll-id").textContent = "Copied ID!";
+  };
+  document.querySelectorAll('input[name="f-status"], #f-max-bbc, #f-trait, #f-sort').forEach((el) => {
+    el.addEventListener("input", drawItems);
+    el.addEventListener("change", drawItems);
+  });
+  drawItems();
+}
+
+async function renderItem(collId, itemId) {
+  setActiveNav("explore");
+  const app = document.getElementById("app");
+  app.innerHTML = '<div class="loading-box">Loading item...</div>';
+  const data = await apiGet("/api/v1/items/" + encodeURIComponent(collId) + "/" + encodeURIComponent(itemId));
+  const it = data.item;
+  const offers = data.offers || [];
+  const act = data.activity || [];
+  const recConf = state.health?.recommended_confirmations || 120;
+  const confOk = it.confirmations >= recConf;
+
+  const art = makeArtDataUri(it.art_seed, it.name);
+  let actionHtml = "";
+  if (it.listing) {
+    actionHtml =
+      '<div style="font-size:0.84rem;color:var(--text-muted)">Fixed-Price Listing #' + esc(it.listing.id) + (it.listing.status === "pending" ? " · Pending NFT deposit" : "") + "</div>" +
+      '<div style="font-size:1.7rem;font-weight:800;margin:4px 0 14px">' + esc(it.listing.price_bbc) + " BBC</div>" +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+      '<button class="btn-primary" id="btn-buy-now">Buy Now (Encode Tx)</button>' +
+      '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+      "</div>";
+  } else if (it.auction) {
+    const a = it.auction;
+    actionHtml =
+      '<div style="font-size:0.84rem;color:var(--text-muted)">Live English Auction #' + esc(a.id) + (a.status === "pending" ? " · Pending NFT deposit" : "") + " · Ends in " + esc(blocksToEta(a.blocks_remaining)) + "</div>" +
+      '<div style="font-size:1.55rem;font-weight:800;margin:4px 0 12px">' +
+      (Number(a.highest_bid_base) > 0 ? "Highest Bid: " + esc(a.highest_bid_bbc) + " BBC" : "Reserve: " + esc(a.reserve_bbc) + " BBC") +
+      "</div>" +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+      '<input type="number" id="bid-bbc-input" min="0.001" step="0.1" placeholder="Bid in BBC" style="width:150px;padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);color:var(--text)" />' +
+      '<button class="btn-primary" id="btn-place-bid">Place Bid (Encode Tx)</button>' +
+      '<button class="btn-secondary" id="btn-settle-auction">Settle Auction</button>' +
+      "</div>";
+  } else {
+    actionHtml =
+      '<div style="color:var(--text-muted);margin-bottom:12px">Not currently listed on nft-market.</div>' +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+      '<button class="btn-primary" id="btn-list-item">List for Sale</button>' +
+      '<button class="btn-secondary" id="btn-start-auction">Start Auction</button>' +
+      '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+      "</div>";
+  }
+
+  app.innerHTML =
+    '<div class="item-layout">' +
+    "<div>" +
+    '<div class="panel" style="padding:0;overflow:hidden"><img src="' + art + '" alt="' + esc(it.name) + '" style="width:100%;display:block" /></div>' +
+    '<div class="panel"><h3>Properties</h3><div class="traits-grid">' +
+    ((it.traits || []).length
+      ? it.traits.map((t) => '<div class="trait-box"><div class="t-type">' + esc(t.trait_type) + '</div><div class="t-val">' + esc(t.value) + "</div></div>").join("")
+      : '<div style="color:var(--text-muted)">No traits recorded.</div>') +
+    "</div></div>" +
+    '<div class="panel"><h3>On-Chain Details</h3>' +
+    '<div class="kv-row"><span>Collection ID</span><span class="mono">' + esc(shortHex(it.coll_id)) + "</span></div>" +
+    '<div class="kv-row"><span>Item ID</span><span class="mono">#' + esc(it.item_id) + "</span></div>" +
+    '<div class="kv-row"><span>Standard</span><span>BBC Native Module-2 (Unique 1-of-1)</span></div>' +
+    '<div class="kv-row"><span>Metadata SHA3-256</span><span class="mono">' + esc(shortHex(it.metadata_hash)) + (it.frozen ? " (Frozen)" : " (Mutable)") + "</span></div>" +
+    '<div class="kv-row"><span>Enforced Royalty</span><span>' + esc((it.enforced_royalty_bps / 100).toFixed(2)) + "% (Signalled " + esc((it.royalty_bps / 100).toFixed(2)) + "%)</span></div>" +
+    '<div class="kv-row"><span>Confirmations</span><span class="pill ' + (confOk ? "ok" : "warn") + '">' + esc(it.confirmations) + " / " + esc(recConf) + (confOk ? " Confirmed" : " Pending") + "</span></div>" +
+    "</div>" +
+    "</div>" +
+
+    "<div>" +
+    '<a href="#collection/' + esc(it.coll_id) + '" style="color:var(--accent);font-weight:600">' + esc(it.coll_name) + "</a>" +
+    '<h1 style="margin:6px 0 10px">' + esc(it.name) + "</h1>" +
+    '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px;font-size:0.9rem;color:var(--text-muted)">' +
+    '<span>Owned by <a href="#account/' + esc(it.owner) + '" class="mono" style="color:var(--accent)">' + esc(shortHex(it.owner)) + "</a></span>" +
+    '<span>Creator <span class="mono">' + esc(shortHex(it.creator)) + "</span></span>" +
+    "</div>" +
+
+    '<div class="panel">' + actionHtml + "</div>" +
+
+    '<div class="panel"><h3>Active Offers (' + offers.length + ")</h3>" +
+    (offers.length
+      ? '<table><thead><tr><th>Offer</th><th>Buyer</th><th>Expires Block</th><th>ID</th></tr></thead><tbody>' +
+        offers.map((o) => "<tr><td><strong>" + esc(o.amount_bbc) + ' BBC</strong></td><td class="mono">' + esc(shortHex(o.buyer)) + "</td><td>#" + esc(o.expires_at) + "</td><td>#" + esc(o.id) + "</td></tr>").join("") +
+        "</tbody></table>"
+      : '<div style="color:var(--text-muted)">No active escrowed offers.</div>') +
+    "</div>" +
+
+    '<div class="panel"><h3>Item Activity &amp; Provenance</h3>' +
+    (act.length
+      ? '<table><thead><tr><th>Event</th><th>Amount</th><th>From</th><th>To</th><th>Block</th></tr></thead><tbody>' +
+        act.map((a) => "<tr><td>" + esc(a.event_type) + "</td><td>" + esc(a.amount_bbc) + ' BBC</td><td class="mono">' + esc(shortHex(a.from_addr)) + '</td><td class="mono">' + esc(shortHex(a.to_addr || "—")) + "</td><td>#" + esc(a.block_height) + "</td></tr>").join("") +
+        "</tbody></table>"
+      : '<div style="color:var(--text-muted)">No recorded events yet.</div>') +
+    "</div>" +
+    "</div></div>";
+
+  const buyBtn = document.getElementById("btn-buy-now");
+  if (buyBtn && it.listing) {
+    buyBtn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/buy-listing", {
+        listing_id: it.listing.id,
+        price_base: it.listing.price_base,
+      });
+      showTxPayloadModal("Buy Listing #" + it.listing.id, enc);
+    };
+  }
+
+  const bidBtn = document.getElementById("btn-place-bid");
+  if (bidBtn && it.auction) {
+    bidBtn.onclick = async () => {
+      const bbc = document.getElementById("bid-bbc-input").value || "1";
+      const base = bbcToBase(bbc);
+      if (!base) return alert("Enter a valid BBC amount");
+      const enc = await apiPost("/api/v1/tx/encode/place-bid", {
+        auction_id: it.auction.id,
+        bid_base: base,
+      });
+      showTxPayloadModal("Place Bid on Auction #" + it.auction.id, enc);
+    };
+  }
+
+  const settleBtn = document.getElementById("btn-settle-auction");
+  if (settleBtn && it.auction) {
+    settleBtn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/settle-auction", { id: it.auction.id });
+      showTxPayloadModal("Settle Auction #" + it.auction.id, enc);
+    };
+  }
+
+  const offerBtn = document.getElementById("btn-make-offer");
+  if (offerBtn) {
+    offerBtn.onclick = async () => {
+      const bbc = prompt("Offer amount in BBC (min 0.001):", "5");
+      if (!bbc) return;
+      const base = bbcToBase(bbc);
+      if (!base) return alert("Invalid BBC amount");
+      const exp = (state.health?.indexed_height || 24850) + 2880;
+      const enc = await apiPost("/api/v1/tx/encode/make-offer", {
+        coll_id: it.coll_id,
+        item_id: it.item_id,
+        amount_base: base,
+        expires_at: exp,
+      });
+      showTxPayloadModal("Make Escrowed Offer", enc);
+    };
+  }
+
+  const listBtn = document.getElementById("btn-list-item");
+  if (listBtn) {
+    listBtn.onclick = async () => {
+      const bbc = prompt("Fixed listing amount in BBC (min 0.001):", "10");
+      if (!bbc) return;
+      const base = bbcToBase(bbc);
+      if (!base) return alert("Invalid BBC amount");
+      const enc = await apiPost("/api/v1/tx/encode/create-listing", {
+        coll_id: it.coll_id,
+        item_id: it.item_id,
+        price_base: base,
+      });
+      showTxPayloadModal("Step 1/2: Create Listing Intent", enc);
+    };
+  }
+
+  const aucBtn = document.getElementById("btn-start-auction");
+  if (aucBtn) {
+    aucBtn.onclick = async () => {
+      const bbc = prompt("Reserve amount in BBC (min 0.001):", "5");
+      if (!bbc) return;
+      const base = bbcToBase(bbc);
+      if (!base) return alert("Invalid BBC amount");
+      const endH = (state.health?.indexed_height || 24850) + 2880;
+      const enc = await apiPost("/api/v1/tx/encode/create-auction", {
+        coll_id: it.coll_id,
+        item_id: it.item_id,
+        reserve_base: base,
+        min_increment_bps: 500,
+        start_height: 0,
+        end_height: endH,
+      });
+      showTxPayloadModal("Step 1/2: Create English Auction Intent", enc);
+    };
+  }
+}
+
+async function renderActivity() {
+  setActiveNav("activity");
+  const app = document.getElementById("app");
+  const rows = await apiGet("/api/v1/activity?limit=50");
+  app.innerHTML =
+    '<div class="section-head"><h2>Marketplace Activity</h2></div>' +
+    '<div class="table-wrap"><table><thead><tr>' +
+    "<th>Event</th><th>Item</th><th>Amount</th><th>Royalty</th><th>From</th><th>To</th><th>Block</th>" +
+    "</tr></thead><tbody>" +
+    rows.map((a) =>
+      '<tr class="clickable" data-href="#item/' + esc(a.coll_id) + "/" + esc(a.item_id) + '">' +
+      '<td><span class="pill">' + esc(a.event_type) + "</span></td>" +
+      "<td><strong>" + esc(a.item_name || "#" + a.item_id) + '</strong><div style="font-size:0.78rem;color:var(--text-muted)">' + esc(a.coll_name) + "</div></td>" +
+      "<td>" + esc(a.amount_bbc) + " BBC</td>" +
+      "<td>" + esc(a.royalty_bbc) + " BBC</td>" +
+      '<td class="mono">' + esc(shortHex(a.from_addr)) + "</td>" +
+      '<td class="mono">' + esc(shortHex(a.to_addr || "—")) + "</td>" +
+      "<td>#" + esc(a.block_height) + "</td>" +
+      "</tr>"
+    ).join("") +
+    "</tbody></table></div>";
+  bindCardClicks(app);
+}
+
+async function renderCreate() {
+  setActiveNav("create");
+  const app = document.getElementById("app");
+  app.innerHTML =
+    '<div class="section-head"><h2>Creator Mint Studio (BBC Native Module-2)</h2></div>' +
+    '<p style="color:var(--text-muted);margin-top:-8px;margin-bottom:22px">Prepare canonical unsigned Layer-1 Module-2 transactions with SHA3-256 metadata hashing. Sign offline with Blazar Wallet or <code>bbc-sdk</code>.</p>' +
+
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:24px">' +
+    '<div class="panel"><h3>1. Create Collection (Method 3)</h3>' +
+    '<form id="form-create-coll" class="form-grid">' +
+    '<div class="field"><label>Collection Name (1–32 printable ASCII)</label><input id="cc-name" required maxlength="32" value="My BBC Collection" /></div>' +
+    '<div class="field"><label>Creator Address (optional, derives Collection ID)</label><input id="cc-creator" class="mono" value="' + esc(state.walletAddress) + '" placeholder="64 hex chars" /></div>' +
+    '<div class="field"><label>32-byte Salt (64 hex chars)</label><input id="cc-salt" class="mono" required value="0000000000000000000000000000000000000000000000000000000000000001" /></div>' +
+    '<div class="field"><label>Royalty (basis points, e.g. 500 = 5%, enforced cap 2500)</label><input id="cc-roy" type="number" min="0" max="10000" value="500" /></div>' +
+    '<div class="field"><label>Collection Metadata JSON (hashed via SHA3-256)</label><textarea id="cc-meta" rows="3">{"name":"My BBC Collection","description":"Native Module-2 NFTs on Blazar Bot Chain"}</textarea></div>' +
+    '<button type="submit" class="btn-primary">Encode CREATE_COLLECTION Tx</button>' +
+    "</form></div>" +
+
+    '<div class="panel"><h3>2. Mint Unique NFT (Method 4: MINT_TO)</h3>' +
+    '<form id="form-mint-nft" class="form-grid">' +
+    '<div class="field"><label>Collection ID (64 hex chars)</label><input id="mt-coll" class="mono" required value="1111111111111111111111111111111111111111111111111111111111111111" /></div>' +
+    '<div class="field"><label>Recipient Address (64 hex chars)</label><input id="mt-to" class="mono" required value="' + esc(state.walletAddress || "b100000000000000000000000000000000000000000000000000000000000001") + '" /></div>' +
+    '<div class="field"><label>Item ID (u64)</label><input id="mt-id" type="number" min="1" value="1" required /></div>' +
+    '<div class="field"><label>Item Metadata JSON (hashed via SHA3-256)</label><textarea id="mt-meta" rows="4">{"name":"Artifact #1","attributes":[{"trait_type":"Tier","value":"Genesis"}]}</textarea></div>' +
+    '<button type="submit" class="btn-primary">Encode MINT_TO Tx</button>' +
+    "</form></div>" +
+    "</div>";
+
+  document.getElementById("form-create-coll").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const enc = await apiPost("/api/v1/tx/encode/create-collection", {
+        creator: document.getElementById("cc-creator").value.trim() || null,
+        salt_hex: document.getElementById("cc-salt").value.trim(),
+        flags: 0,
+        royalty_bps: Number(document.getElementById("cc-roy").value),
+        metadata_json: document.getElementById("cc-meta").value,
+        name: document.getElementById("cc-name").value.trim(),
+      });
+      showTxPayloadModal("CREATE_COLLECTION Unsigned Payload", enc);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  document.getElementById("form-mint-nft").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const enc = await apiPost("/api/v1/tx/encode/mint-to", {
+        coll_id: document.getElementById("mt-coll").value.trim(),
+        to: document.getElementById("mt-to").value.trim(),
+        item_id: Number(document.getElementById("mt-id").value),
+        amount: "1",
+        metadata_json: document.getElementById("mt-meta").value,
+      });
+      showTxPayloadModal("MINT_TO Unsigned Payload", enc);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+}
+
+async function renderAccount(addr) {
+  setActiveNav("");
+  const app = document.getElementById("app");
+  app.innerHTML = '<div class="loading-box">Loading account...</div>';
+  const data = await apiGet("/api/v1/account/" + encodeURIComponent(addr));
+  app.innerHTML =
+    '<div class="section-head"><h2>Account <span class="mono">' + esc(shortHex(data.address)) + '</span></h2>' +
+    '<button class="btn-primary" id="btn-withdraw">Encode withdraw() Tx</button></div>' +
+    "<h3>Owned Items (" + data.owned_items.length + ")</h3>" +
+    '<div class="card-grid">' +
+    (data.owned_items.length
+      ? data.owned_items.map((it) =>
+          renderNftCard({
+            coll_id: it.coll_id,
+            coll_name: it.coll_name,
+            item_id: it.item_id,
+            item_name: it.name,
+            art_seed: it.art_seed,
+            price_bbc: it.listing ? it.listing.price_bbc : "Owned",
+          })
+        ).join("")
+      : '<div class="loading-box">No items owned by this address.</div>') +
+    "</div>";
+  bindCardClicks(app);
+  document.getElementById("btn-withdraw").onclick = async () => {
+    const enc = await apiPost("/api/v1/tx/encode/withdraw", {});
+    showTxPayloadModal("Withdraw Pending BBC Proceeds", enc);
+  };
+}
+
+async function renderAgents() {
+  setActiveNav("agents");
+  const origin = location.origin;
+  const app = document.getElementById("app");
+  const queries = [
+    `curl -s ${origin}/api/v1/stats | jq`,
+    `curl -s ${origin}/api/v1/collections | jq`,
+    `curl -s ${origin}/api/v1/auctions | jq`,
+    `curl -s ${origin}/api/v1/listings | jq`,
+  ].join("\n");
+  const encoders = [
+    "# Encode a place_bid call (2 BBC on auction #1)",
+    `curl -s -X POST ${origin}/api/v1/tx/encode/place-bid \\`,
+    "  -H 'Content-Type: application/json' \\",
+    `  -d '${JSON.stringify({ auction_id: 1, bid_base: "2000000000000000000" })}' | jq`,
+    "",
+    "# Encode a 2-step listing (Step 1: create_listing, Step 2: Module-2 TRANSFER)",
+    `curl -s -X POST ${origin}/api/v1/tx/encode/create-listing \\`,
+    "  -H 'Content-Type: application/json' \\",
+    `  -d '${JSON.stringify({ coll_id: "1111...1111", item_id: 1, price_base: "10000000000000000000" })}' | jq`,
+  ].join("\n");
+  app.innerHTML =
+    '<div class="section-head"><h2>Agent &amp; Bot JSON API</h2><span class="pill ok">Machine-Readable · Zero Auth</span></div>' +
+    '<div class="panel"><h3>1. Query Floor, Auctions &amp; Marketplace State</h3>' +
+    '<pre class="code-block">' +
+    esc(queries) +
+    "</pre></div>" +
+    '<div class="panel"><h3>2. Encode Unsigned Contract Calls (Buy / Bid / Offer / List)</h3>' +
+    '<pre class="code-block">' +
+    esc(encoders) +
+    "</pre></div>" +
+    '<div class="panel"><h3>3. Security &amp; Finality Notes for Autonomous Agents</h3>' +
+    "<ul>" +
+    "<li>Always verify <code>bbc_getAccount(market_contract).code_hash == " + esc(state.health?.contract_code_hash || "") + "</code> before signing.</li>" +
+    "<li>Simulate every transaction with <code>bbc_simulate</code> and sign <code>max_storage_deposit</code> from <code>storage_deposit_needed</code>.</li>" +
+    "<li>Treat collections and items by 32-byte ID, never by display name (names are untrusted text).</li>" +
+    "<li>Wait for <code>recommended_confirmations</code> (120 blocks on mainnet) before treating settlement as final.</li>" +
+    "</ul></div>";
+}
+
+async function route() {
+  const hash = location.hash || "#explore";
+  try {
+    if (hash.startsWith("#collection/")) {
+      await renderCollection(decodeURIComponent(hash.slice("#collection/".length)));
+    } else if (hash.startsWith("#item/")) {
+      const parts = hash.slice("#item/".length).split("/");
+      await renderItem(decodeURIComponent(parts[0] || ""), decodeURIComponent(parts[1] || "0"));
+    } else if (hash.startsWith("#account/")) {
+      await renderAccount(decodeURIComponent(hash.slice("#account/".length)));
+    } else if (hash === "#auctions") {
+      await renderAuctions();
+    } else if (hash === "#activity") {
+      await renderActivity();
+    } else if (hash === "#create") {
+      await renderCreate();
+    } else if (hash === "#agents") {
+      await renderAgents();
+    } else {
+      await renderExplore();
+    }
+  } catch (err) {
+    document.getElementById("app").innerHTML =
+      '<div class="panel"><h3>Error</h3><p>' + esc(err.message) + "</p></div>";
+  }
+}
+
+async function boot() {
+  const savedTheme = localStorage.getItem("bbc_theme") || "light";
+  document.documentElement.setAttribute("data-theme", savedTheme);
+  document.getElementById("theme-toggle").onclick = () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("bbc_theme", next);
+  };
+  document.getElementById("wallet-btn").onclick = openWalletModal;
+  document.getElementById("modal-close").onclick = closeModal;
+  document.getElementById("modal-backdrop").onclick = (e) => {
+    if (e.target.id === "modal-backdrop") closeModal();
+  };
+  document.getElementById("global-search").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value.trim();
+    if (!location.hash || location.hash === "#explore") renderExplore();
+  });
+  updateWalletButton();
+
+  const [health, stats, collections, listings, auctions] = await Promise.all([
+    apiGet("/api/v1/health"),
+    apiGet("/api/v1/stats"),
+    apiGet("/api/v1/collections"),
+    apiGet("/api/v1/listings"),
+    apiGet("/api/v1/auctions"),
+  ]);
+  state.health = health;
+  state.stats = stats;
+  state.collections = collections;
+  state.listings = listings;
+  state.auctions = auctions;
+
+  document.getElementById("chain-badge").textContent =
+    "Mode: " + health.mode + " · Height #" + health.indexed_height + " · Finality: " + health.recommended_confirmations + " blk";
+  document.getElementById("footer-hash").textContent =
+    "Contract Code Hash: " + shortHex(health.contract_code_hash);
+
+  window.addEventListener("hashchange", route);
+  await route();
+}
+
+boot();

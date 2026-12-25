@@ -1,0 +1,21 @@
+# Vendored verbatim from blazar-bot-chain crates/bbc-contract-sdk (src/ unchanged; see
+# vendor/README.md for the source checksums). Package fields are pinned explicitly so the
+# crate metadata, and therefore the wasm bytes, do not depend on the host workspace.
+[package]
+name = "bbc-contract-sdk"
+description = "Blazar Bot Chain contract SDK: no_std, zero-unsafe ABI definitions, checked math, codec and a mock host for native tests"
+version = "0.1.0-beta.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# In-memory journaled host so contract logic can be unit-tested natively (needs alloc).
+mock = []
+
+[dependencies]
+
+[lints]
+workspace = true

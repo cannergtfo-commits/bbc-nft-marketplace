@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blazar Bazaar — BBC NFT Marketplace</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#explore" class="brand" id="brand-link">
+        <span class="brand-mark" aria-hidden="true">B</span>
+        <span class="brand-text">
+          <strong>Blazar Bazaar</strong>
+          <small>BBC Native NFTs</small>
+        </span>
+      </a>
+
+      <div class="search-wrap">
+        <input id="global-search" type="search" placeholder="Search collections, items, or addresses..." autocomplete="off" />
+      </div>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#explore" data-nav="explore" class="active">Explore</a>
+        <a href="#auctions" data-nav="auctions">Auctions</a>
+        <a href="#activity" data-nav="activity">Activity</a>
+        <a href="#create" data-nav="create">Create</a>
+        <a href="#agents" data-nav="agents">Agent API</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="theme-toggle" class="btn-icon" title="Toggle light/dark theme" aria-label="Toggle theme">◐</button>
+        <button id="wallet-btn" class="btn-primary">Connect Address</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="status-strip">
+    <div class="container status-strip-inner">
+      <span>Beta · AI security-reviewed, not yet independently audited.</span>
+      <span id="chain-badge" class="mono">Loading chain state...</span>
+    </div>
+  </div>
+
+  <main id="app" class="container main-content">
+    <div class="loading-box">Loading Blazar Bazaar...</div>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Blazar Bazaar</strong> · Blazar Bot Chain (BBC) Native Module-2 + Escrowed Auction Contract (0% protocol fee)
+      </div>
+      <div class="mono" id="footer-hash">Code Hash: ab1c01f3...36a2c</div>
+    </div>
+  </footer>
+
+  <!-- Modal for Wallet Address / Tx Payload -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
