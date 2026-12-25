@@ -19,7 +19,8 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
 3. **`crates/bbc-nft-indexer` (Rust + Axum + SQLite + Embedded Web UI)**
    - Throttled BBC JSON-RPC indexer (`>= 125 ms` between RPC calls), reorg-safe sync that stores `(height, block_id)` and raw logs, detects PoW forks by block hash, and rebuilds projections by replaying surviving raw events, tracks `recommended_confirmations = 120`.
    - Bot/agent-friendly JSON API (`/api/v1/*`) plus unsigned transaction encoders (`/api/v1/tx/encode/*`) for Blazar Wallet, `bbc-sdk`, and autonomous agents.
-   - Embedded OpenSea-style web UI (`web/`) with CSP headers and strict escaping of all chain-sourced text.
+   - `GET /api/v1/profile/{address}` returns a wallet profile: owned NFTs (optional `?collection=` filter), active listings, individual and collection offers made/received, summary counters, and pending withdrawable BBC. Malformed addresses return HTTP 400; unknown or empty addresses return HTTP 200 with empty arrays.
+   - Embedded OpenSea-style web UI (`web/`) with CSP headers and strict escaping of all chain-sourced text. Profile lives at `#/profile` (connected wallet) and `#/profile/<address>` (bookmarkable).
 
 ## Build & Verify
 
