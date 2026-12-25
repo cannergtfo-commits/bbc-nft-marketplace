@@ -193,6 +193,38 @@ pub fn encode_make_offer(coll: &[u8; 32], item_id: u64, expires_at: u64) -> Vec<
     out
 }
 
+/// `make_collection_offer`: `coll[32] || price_per_item u128 LE || quantity u64 LE || expires_at u64 LE`.
+pub fn encode_make_collection_offer(
+    coll: &[u8; 32],
+    price_per_item: u128,
+    quantity: u64,
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(coll);
+    out.extend_from_slice(&price_per_item.to_le_bytes());
+    out.extend_from_slice(&quantity.to_le_bytes());
+    out.extend_from_slice(&expires_at.to_le_bytes());
+    out
+}
+
+/// `prepare_accept_collection_offer` / `finalize_accept_collection_offer`:
+/// `offer_id u64 LE || item_id u64 LE`.
+pub fn encode_offer_item(offer_id: u64, item_id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&offer_id.to_le_bytes());
+    out.extend_from_slice(&item_id.to_le_bytes());
+    out
+}
+
+/// `cancel_offer_intent` / `cancel_collection_offer_intent`: `coll[32] || item_id u64 LE`.
+pub fn encode_coll_item(coll: &[u8; 32], item_id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(coll);
+    out.extend_from_slice(&item_id.to_le_bytes());
+    out
+}
+
 // ---------------------------------------------------------------------------
 // nft-market Event Decoder (for bbc_getLogs)
 // ---------------------------------------------------------------------------
@@ -277,6 +309,69 @@ pub enum MarketEvent {
         royalty_base: String,
         fee_base: String,
         creator: String,
+    },
+    OfferIntentSet {
+        offer_id: u64,
+        seller: String,
+    },
+    OfferIntentCancelled {
+        coll_id: String,
+        item_id: u64,
+    },
+    Withdrawn {
+        addr: String,
+        amount_base: String,
+    },
+}
+
+/// Collection-offers contract code hash (`scripts/expected/nft_collection_offers.txt`).
+pub const OFFERS_CODE_HASH: &str =
+    "40fbb8865fa7ef181fc7b5986ede1547a8030a4e0dcbc12452d37b74d2d9c475";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CollectionOfferEvent {
+    Init {
+        fee_recipient: String,
+        fee_bps: u16,
+    },
+    Made {
+        offer_id: u64,
+        buyer: String,
+        coll_id: String,
+        price_base: String,
+        quantity: u64,
+        expires_at: u64,
+    },
+    Intent {
+        offer_id: u64,
+        seller: String,
+        coll_id: String,
+        item_id: u64,
+    },
+    Filled {
+        offer_id: u64,
+        seller: String,
+        buyer: String,
+        coll_id: String,
+        item_id: u64,
+        price_base: String,
+        royalty_base: String,
+        fee_base: String,
+        creator: String,
+        remaining: u64,
+    },
+    Canceled {
+        offer_id: u64,
+        remaining: u64,
+        refund_base: String,
+    },
+    IntentCanceled {
+        coll_id: String,
+        item_id: u64,
+    },
+    Withdraw {
+        addr: String,
+        amount_base: String,
     },
 }
 
@@ -571,6 +666,73 @@ pub fn decode_market_event(topic: &[u8; 32], data: &[u8]) -> Option<MarketEvent>
             fee_base: read_u128_at(data, 144)?.to_string(),
             creator: read_hex32_at(data, 160)?,
         }),
+        "OfferIntentSet" if data.len() == 40 => Some(MarketEvent::OfferIntentSet {
+            offer_id: read_u64_at(data, 0)?,
+            seller: read_hex32_at(data, 8)?,
+        }),
+        "OfferIntentCancelled" if data.len() == 40 => Some(MarketEvent::OfferIntentCancelled {
+            coll_id: read_hex32_at(data, 0)?,
+            item_id: read_u64_at(data, 32)?,
+        }),
+        "Withdrawn" if data.len() == 48 => Some(MarketEvent::Withdrawn {
+            addr: read_hex32_at(data, 0)?,
+            amount_base: read_u128_at(data, 32)?.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Decode a raw contract log emitted by `bbc-nft-collection-offers`.
+pub fn decode_collection_offer_event(
+    topic: &[u8; 32],
+    data: &[u8],
+) -> Option<CollectionOfferEvent> {
+    match topic_name(topic) {
+        "CollectionOffersInit" if data.len() == 34 => Some(CollectionOfferEvent::Init {
+            fee_recipient: read_hex32_at(data, 0)?,
+            fee_bps: read_u16_at(data, 32)?,
+        }),
+        "CollectionOfferMade" if data.len() == 104 => Some(CollectionOfferEvent::Made {
+            offer_id: read_u64_at(data, 0)?,
+            buyer: read_hex32_at(data, 8)?,
+            coll_id: read_hex32_at(data, 40)?,
+            price_base: read_u128_at(data, 72)?.to_string(),
+            quantity: read_u64_at(data, 88)?,
+            expires_at: read_u64_at(data, 96)?,
+        }),
+        "CollectionOfferIntent" if data.len() == 80 => Some(CollectionOfferEvent::Intent {
+            offer_id: read_u64_at(data, 0)?,
+            seller: read_hex32_at(data, 8)?,
+            coll_id: read_hex32_at(data, 40)?,
+            item_id: read_u64_at(data, 72)?,
+        }),
+        "CollectionOfferFilled" if data.len() == 200 => Some(CollectionOfferEvent::Filled {
+            offer_id: read_u64_at(data, 0)?,
+            seller: read_hex32_at(data, 8)?,
+            buyer: read_hex32_at(data, 40)?,
+            coll_id: read_hex32_at(data, 72)?,
+            item_id: read_u64_at(data, 104)?,
+            price_base: read_u128_at(data, 112)?.to_string(),
+            royalty_base: read_u128_at(data, 128)?.to_string(),
+            fee_base: read_u128_at(data, 144)?.to_string(),
+            creator: read_hex32_at(data, 160)?,
+            remaining: read_u64_at(data, 192)?,
+        }),
+        "CollectionOfferCanceled" if data.len() == 32 => Some(CollectionOfferEvent::Canceled {
+            offer_id: read_u64_at(data, 0)?,
+            remaining: read_u64_at(data, 8)?,
+            refund_base: read_u128_at(data, 16)?.to_string(),
+        }),
+        "CollectionOfferIntentCanceled" if data.len() == 40 => {
+            Some(CollectionOfferEvent::IntentCanceled {
+                coll_id: read_hex32_at(data, 0)?,
+                item_id: read_u64_at(data, 32)?,
+            })
+        }
+        "Withdraw" if data.len() == 48 => Some(CollectionOfferEvent::Withdraw {
+            addr: read_hex32_at(data, 0)?,
+            amount_base: read_u128_at(data, 32)?.to_string(),
+        }),
         _ => None,
     }
 }
@@ -643,5 +805,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn decode_collection_offer_made_layout() {
+        let mut topic = [0u8; 32];
+        let name = b"CollectionOfferMade";
+        if let Some(dst) = topic.get_mut(..name.len()) {
+            dst.copy_from_slice(name);
+        }
+        let mut data = Vec::with_capacity(104);
+        data.extend_from_slice(&9u64.to_le_bytes());
+        data.extend_from_slice(&[0xB1; 32]);
+        data.extend_from_slice(&[0x11; 32]);
+        data.extend_from_slice(&(2u128.saturating_mul(ONE_BBC)).to_le_bytes());
+        data.extend_from_slice(&3u64.to_le_bytes());
+        data.extend_from_slice(&25000u64.to_le_bytes());
+        let ev = decode_collection_offer_event(&topic, &data);
+        assert!(matches!(
+            ev,
+            Some(CollectionOfferEvent::Made {
+                offer_id: 9,
+                quantity: 3,
+                expires_at: 25000,
+                ..
+            })
+        ));
+        let args = encode_make_collection_offer(&[0x11; 32], ONE_BBC, 2, 99);
+        assert_eq!(args.len(), 64);
+        assert_eq!(encode_offer_item(4, 7).len(), 16);
     }
 }

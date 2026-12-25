@@ -1,0 +1,24 @@
+[package]
+name = "bbc-nft-collection-offers"
+description = "Standalone BBC WASM contract for escrowed collection-wide NFT buy offers: offer X BBC per item for any unique NFT in a collection, with 2-step accept, creator royalties, and pull-payment withdrawals. Beta · AI security-reviewed, not yet independently audited."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bbc-contract-sdk.workspace = true
+
+[dev-dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+num-bigint = "=0.4.8"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bbc-contract-env.workspace = true
+
+[lints]
+workspace = true

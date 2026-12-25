@@ -10,7 +10,8 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
 2. **`contracts/nft-market` (Rust/WASM, `wasm32v1-none`, `no_std`, zero deps)**
    - Fixed-price listings (`create_listing`, `activate_listing`, `cancel_listing`, `buy_listing`).
    - Timed English auctions (`create_auction`, `activate_auction`, `place_bid`, `cancel_auction`, `settle_auction`) with anti-sniping (+10 blocks in final 10 blocks, capped at +120 blocks).
-   - Escrowed buy offers (`make_offer`, `cancel_offer`, `prepare_accept_offer`, `finalize_accept_offer`, `cancel_offer_intent`).
+   - Escrowed buy offers (`make_offer`, `cancel_offer`, `prepare_accept_offer`, `finalize_accept_offer`, `cancel_offer_intent`) on any unique NFT, listed or not.
+2b. **`contracts/nft-collection-offers` (standalone Rust/WASM)** — collection-wide offers: escrow `price_per_item * quantity` BBC for ANY unique NFT in a collection (`make_collection_offer`, `prepare_accept_collection_offer`, `finalize_accept_collection_offer`, `cancel_collection_offer`, `cancel_collection_offer_intent`, `withdraw`). Same 2-step custody, royalty caps, and pull-payment model as `nft-market`. Deployed market/mint WASMs are unchanged.
    - Enforced creator royalties read live from native Module-2 `COLLECTION(coll)` (capped at 25%) + immutable protocol fee set once in `init` (default 0%, max 5%).
    - Pull-over-push BBC withdrawals (`withdraw`) so no recipient can DoS bidding or settlement.
    - **Safe Custody Design:** Uses an `OWNER_OF`-gated Pending-Intent + native Module-2 `TRANSFER` flow (2 txs for sellers) instead of Module-2 `ACCEPT_OFFER`, eliminating the cross-asset drain vector present when a contract calls `ACCEPT_OFFER` on untrusted offers.
@@ -41,7 +42,7 @@ cargo test --locked --offline --workspace
 cargo run --offline --manifest-path tools/nft-gas/Cargo.toml -- \
   "$CARGO_TARGET_DIR/wasm32v1-none/release/bbc_nft_market.wasm"
 
-# Run local demo server
+# Run local demo server (seeds sample listings, individual offers, and collection offers)
 cargo run --offline -p bbc-nft-indexer -- --demo --bind 127.0.0.1:8787
 ```
 
@@ -50,13 +51,13 @@ Open `http://127.0.0.1:8787/mint` for the Imperial Tesserae mint page. Demo mode
 
 ## Running the live indexer
 
-The live indexer (anything other than `--demo`) needs the deployed marketplace contract address. To index Imperial Tesserae mints as well, also pass the mint contract:
+The live indexer (anything other than `--demo`) needs the deployed marketplace contract address. To index Imperial Tesserae mints as well, also pass the mint contract. Collection-wide offers are indexed when `--offers-contract` is set:
 
 ```bash
-cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bbc1q... --rpc http://127.0.0.1:8645/rpc --bind 127.0.0.1:8787
+cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bbc1q... --offers-contract bbc1q... --rpc http://127.0.0.1:8645/rpc --bind 127.0.0.1:8787
 ```
 
-- `--contract` / `BBC_MARKET_CONTRACT` and `--mint-contract` / `BBC_MINT_CONTRACT` take each contract's **bech32m address** (`bbc1q...` on mainnet, `tbbc1...` / `rbbc1...` on testnet / regtest), **not** a hex address. A hex value makes every `bbc_getLogs` call fail, and the sync loop just retries without indexing.
+- `--contract` / `BBC_MARKET_CONTRACT`, `--mint-contract` / `BBC_MINT_CONTRACT`, and `--offers-contract` / `BBC_OFFERS_CONTRACT` take each contract's **bech32m address** (`bbc1q...` on mainnet, `tbbc1...` / `rbbc1...` on testnet / regtest), **not** a hex address. A hex value makes every `bbc_getLogs` call fail, and the sync loop just retries without indexing.
 - `--ipfs-gateway` / `BBC_IPFS_GATEWAY` defaults to `https://ipfs.io/ipfs`. Metadata JSON is cached in SQLite; images are served through `/api/v1/ipfs/...` so the marketplace CSP can keep `img-src 'self'`.
 - Minted Imperial Tesserae NFTs appear in Collections, Explore, and Item views from `Minted` logs even before they are listed. Market-only items still use placeholder names until metadata is resolved.
 - Deploy the mint contract with `scripts/deploy-mint.sh --treasury <64-hex>` (encodes `init` args only; never broadcasts). BBC runs `init` inside the deploy transaction itself, so put those encoded `init` args directly on the deploy tx (value `0`). There is no separate follow-up `init` call. Mint with `POST /api/v1/tx/encode/mint` and exact value `1000000000000000000`.
@@ -92,6 +93,12 @@ While connected through the extension, contract-call actions show a **Sign & Sen
 | Place bid | `place_bid` | Signed & sent via extension |
 | Settle auction | `settle_auction` | Signed & sent via extension |
 | Make escrowed offer | `make_offer` | Signed & sent via extension |
+| Accept individual offer, step 1 | `prepare_accept_offer` | Signed & sent via extension |
+| Accept individual offer, step 2 | `finalize_accept_offer` | Signed & sent via extension |
+| Make collection offer | `make_collection_offer` | Signed & sent via extension |
+| Accept collection offer, step 1 | `prepare_accept_collection_offer` | Signed & sent via extension |
+| Accept collection offer, step 2 | `finalize_accept_collection_offer` | Signed & sent via extension |
+| Withdraw collection-offer proceeds | `withdraw` (offers contract) | Signed & sent via extension |
 | List for sale, step 1 (intent) | `create_listing` | Signed & sent via extension |
 | Start auction, step 1 (intent) | `create_auction` | Signed & sent via extension |
 | Imperial Tesserae mint | `mint` | Signed & sent via extension |

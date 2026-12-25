@@ -457,3 +457,17 @@ button.ext-unavailable { color: var(--text-muted); border-style: dashed; }
 .ext-tx-result .hidden, .hidden.ext-tx-result { display: none; }
 .ext-txid { word-break: break-all; margin: 4px 0 8px; }
 .wallet-status.ok { color: var(--success); }
+
+.offer-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 16px; }
+.offer-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.offer-best {
+  border: 1px solid var(--accent); background: var(--accent-soft);
+  border-radius: var(--radius); padding: 14px 16px; margin-bottom: 18px;
+}
+.offer-best h3 { margin: 0 0 6px; }
+.modal-body .field { margin-bottom: 12px; }
+.modal-body .field label { display: block; font-weight: 600; font-size: 0.86rem; margin-bottom: 5px; }
+.modal-body .field input, .modal-body .field select {
+  width: 100%; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-soft); color: var(--text);
+}

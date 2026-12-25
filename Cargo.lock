@@ -112,6 +112,16 @@ name = "bbc-contract-sdk"
 version = "0.1.0-beta.1"
 
 [[package]]
+name = "bbc-nft-collection-offers"
+version = "0.1.0"
+dependencies = [
+ "bbc-contract-env",
+ "bbc-contract-sdk",
+ "num-bigint",
+ "proptest",
+]
+
+[[package]]
 name = "bbc-nft-indexer"
 version = "0.1.0"
 dependencies = [

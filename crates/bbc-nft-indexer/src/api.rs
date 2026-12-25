@@ -2,9 +2,10 @@
 
 use crate::codec::{
     IMPERIAL_BASE_URI, IMPERIAL_MAX_SUPPLY, IMPERIAL_NAME, IMPERIAL_PROVENANCE, MINT_PRICE_BASE,
-    ONE_BBC, derive_collection_id, encode_create_auction, encode_create_listing,
-    encode_m2_create_collection, encode_m2_mint_to, encode_m2_transfer, encode_make_offer,
-    encode_mint_init, encode_u64_id, parse_hex32, parse_u128, sha3_256_hex,
+    ONE_BBC, derive_collection_id, encode_coll_item, encode_create_auction, encode_create_listing,
+    encode_m2_create_collection, encode_m2_mint_to, encode_m2_transfer,
+    encode_make_collection_offer, encode_make_offer, encode_mint_init, encode_offer_item,
+    encode_u64_id, parse_hex32, parse_u128, sha3_256_hex,
 };
 use crate::db::{HealthDto, SharedDb, clamp_list_limit};
 use crate::ipfs::{cid_path_ok, fetch_bytes, ipfs_to_http, parse_metadata_json};
@@ -55,6 +56,7 @@ pub struct AppState {
     pub mode: String,
     pub market_contract: String,
     pub mint_contract: String,
+    pub offers_contract: String,
     pub ipfs_gateway: String,
     pub explorer_base_url: String,
 }
@@ -63,6 +65,7 @@ pub struct AppState {
 pub struct ListQuery {
     pub collection: Option<String>,
     pub item_id: Option<u64>,
+    pub buyer: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -109,6 +112,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/listings", get(list_listings))
         .route("/api/v1/auctions", get(list_auctions))
         .route("/api/v1/offers", get(list_offers))
+        .route("/api/v1/collection-offers", get(list_collection_offers))
+        .route("/api/v1/collection-offers/best", get(best_collection_offer))
         .route("/api/v1/activity", get(list_activity))
         .route("/api/v1/account/{addr}", get(get_account))
         .route(
@@ -125,7 +130,43 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tx/encode/settle-auction", post(tx_settle_auction))
         .route("/api/v1/tx/encode/make-offer", post(tx_make_offer))
         .route("/api/v1/tx/encode/cancel-offer", post(tx_cancel_offer))
+        .route(
+            "/api/v1/tx/encode/prepare-accept-offer",
+            post(tx_prepare_accept_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/finalize-accept-offer",
+            post(tx_finalize_accept_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/cancel-offer-intent",
+            post(tx_cancel_offer_intent),
+        )
         .route("/api/v1/tx/encode/withdraw", post(tx_withdraw))
+        .route(
+            "/api/v1/tx/encode/make-collection-offer",
+            post(tx_make_collection_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/cancel-collection-offer",
+            post(tx_cancel_collection_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/prepare-accept-collection-offer",
+            post(tx_prepare_accept_collection_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/finalize-accept-collection-offer",
+            post(tx_finalize_accept_collection_offer),
+        )
+        .route(
+            "/api/v1/tx/encode/cancel-collection-offer-intent",
+            post(tx_cancel_collection_offer_intent),
+        )
+        .route(
+            "/api/v1/tx/encode/withdraw-offers",
+            post(tx_withdraw_offers),
+        )
         .route("/api/v1/tx/encode/mint", post(tx_mint))
         .route("/api/v1/tx/encode/mint-init", post(tx_mint_init))
         .with_state(state)
@@ -202,7 +243,9 @@ async fn health(State(st): State<AppState>) -> Response {
         indexed_height: db.indexed_height(),
         recommended_confirmations: db.recommended_confirmations(),
         market_contract: st.market_contract,
+        offers_contract: st.offers_contract,
         contract_code_hash: CONTRACT_CODE_HASH,
+        offers_code_hash: crate::codec::OFFERS_CODE_HASH,
         notice: "Beta · AI security-reviewed, not yet independently audited.",
     })
     .into_response()
@@ -451,6 +494,36 @@ async fn list_offers(State(st): State<AppState>, Query(q): Query<ListQuery>) -> 
         q.item_id,
         clamp_list_limit(q.limit),
     ) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn list_collection_offers(
+    State(st): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.list_collection_offers(
+        q.collection.as_deref(),
+        q.buyer.as_deref(),
+        clamp_list_limit(q.limit),
+    ) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn best_collection_offer(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Response {
+    let Some(coll) = q.collection.as_deref() else {
+        return bad_request("collection query parameter is required");
+    };
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.best_collection_offer(coll) {
         Ok(v) => Json(v).into_response(),
         Err(e) => db_err_resp("api", e),
     }
@@ -708,7 +781,7 @@ async fn tx_transfer_nft(Json(req): Json<TransferNftReq>) -> Response {
         calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
-        note: "Always call create_listing / create_auction / prepare_accept_offer BEFORE transferring an NFT to the market contract.".to_string(),
+        note: "Always call create_listing / create_auction / prepare_accept_offer / prepare_accept_collection_offer BEFORE transferring an NFT to the matching escrow contract.".to_string(),
     })
     .into_response()
 }
@@ -968,6 +1041,76 @@ async fn tx_cancel_offer(State(st): State<AppState>, Json(req): Json<IdReq>) -> 
     .into_response()
 }
 
+async fn tx_prepare_accept_offer(State(st): State<AppState>, Json(req): Json<IdReq>) -> Response {
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(st.market_contract),
+        entry: Some("prepare_accept_offer"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Step 1 of 2: lock the NFT for this offer. Step 2: Module-2 TRANSFER to the market contract, then finalize_accept_offer.".to_string(),
+    })
+    .into_response()
+}
+
+async fn tx_finalize_accept_offer(State(st): State<AppState>, Json(req): Json<IdReq>) -> Response {
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(st.market_contract),
+        entry: Some("finalize_accept_offer"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Step 2 of 2: after the NFT is held by nft-market, settle the offer. Seller proceeds are claimed with withdraw().".to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CollItemReq {
+    coll_id: String,
+    item_id: u64,
+}
+
+async fn tx_cancel_offer_intent(
+    State(st): State<AppState>,
+    Json(req): Json<CollItemReq>,
+) -> Response {
+    let Ok(coll) = parse_hex32(&req.coll_id) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid coll_id");
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(st.market_contract),
+        entry: Some("cancel_offer_intent"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_coll_item(&coll, req.item_id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Reclaim the NFT if the buyer cancelled or the offer expired after deposit."
+            .to_string(),
+    })
+    .into_response()
+}
+
 async fn tx_withdraw(State(st): State<AppState>) -> Response {
     Json(EncodedTx {
         action_type: "CallContract",
@@ -985,6 +1128,216 @@ async fn tx_withdraw(State(st): State<AppState>) -> Response {
         note: "Withdraws caller's entire pull-over-push BBC balance (sale proceeds, royalties, outbid/offer refunds).".to_string(),
     })
         .into_response()
+}
+
+fn require_offers_contract(st: &AppState) -> Result<String, Response> {
+    if st.offers_contract.is_empty() {
+        Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "collection-offers contract is not configured; pass --offers-contract",
+        ))
+    } else {
+        Ok(st.offers_contract.clone())
+    }
+}
+
+#[derive(Deserialize)]
+struct MakeCollectionOfferReq {
+    coll_id: String,
+    price_base: String,
+    quantity: Option<u64>,
+    expires_at: u64,
+}
+
+async fn tx_make_collection_offer(
+    State(st): State<AppState>,
+    Json(req): Json<MakeCollectionOfferReq>,
+) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (Ok(coll), Ok(price)) = (parse_hex32(&req.coll_id), parse_u128(&req.price_base)) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid coll_id or price_base");
+    };
+    if let Err(e) = check_market_amount("price_base", price) {
+        return bad_request(e);
+    }
+    let quantity = req.quantity.unwrap_or(1);
+    if quantity == 0 || quantity > 10_000 {
+        return bad_request("quantity must be between 1 and 10000");
+    }
+    if req.expires_at == 0 {
+        return bad_request("expires_at must be a future block height");
+    }
+    let Some(escrow) = price.checked_mul(u128::from(quantity)) else {
+        return bad_request("price_base * quantity overflow");
+    };
+    if escrow > MARKET_MAX_PRICE {
+        return bad_request("escrow exceeds maximum price");
+    }
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("make_collection_offer"),
+        value_base: escrow.to_string(),
+        args_hex: hex::encode(encode_make_collection_offer(
+            &coll,
+            price,
+            quantity,
+            req.expires_at,
+        )),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Escrows price_per_item * quantity BBC for any unique NFT in the collection."
+            .to_string(),
+    })
+    .into_response()
+}
+
+async fn tx_cancel_collection_offer(
+    State(st): State<AppState>,
+    Json(req): Json<IdReq>,
+) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("cancel_collection_offer"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Buyer anytime, or anyone after expires_at. Remaining escrow is credited for withdraw().".to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OfferItemReq {
+    offer_id: u64,
+    item_id: u64,
+}
+
+async fn tx_prepare_accept_collection_offer(
+    State(st): State<AppState>,
+    Json(req): Json<OfferItemReq>,
+) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("prepare_accept_collection_offer"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_offer_item(req.offer_id, req.item_id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Step 1 of 2: lock the chosen NFT. Step 2: Module-2 TRANSFER to the collection-offers contract, then finalize.".to_string(),
+    })
+    .into_response()
+}
+
+async fn tx_finalize_accept_collection_offer(
+    State(st): State<AppState>,
+    Json(req): Json<OfferItemReq>,
+) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("finalize_accept_collection_offer"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_offer_item(req.offer_id, req.item_id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note:
+            "Step 2 of 2: after the NFT is held by the collection-offers contract, settle one fill."
+                .to_string(),
+    })
+    .into_response()
+}
+
+async fn tx_cancel_collection_offer_intent(
+    State(st): State<AppState>,
+    Json(req): Json<CollItemReq>,
+) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Ok(coll) = parse_hex32(&req.coll_id) else {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid coll_id");
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("cancel_collection_offer_intent"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(encode_coll_item(&coll, req.item_id)),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Reclaim the NFT if the collection offer was cancelled or expired after deposit."
+            .to_string(),
+    })
+    .into_response()
+}
+
+async fn tx_withdraw_offers(State(st): State<AppState>) -> Response {
+    let contract = match require_offers_contract(&st) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(contract),
+        entry: Some("withdraw"),
+        value_base: "0".to_string(),
+        args_hex: String::new(),
+        to: None,
+        value: None,
+        calldata: None,
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Withdraws caller's pull-payment BBC balance on the collection-offers contract."
+            .to_string(),
+    })
+    .into_response()
 }
 
 async fn tx_mint(State(st): State<AppState>) -> Response {
@@ -1107,6 +1460,7 @@ mod tests {
             mode: "demo".to_string(),
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
@@ -1289,6 +1643,7 @@ mod tests {
             mode: "demo".to_string(),
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };
@@ -1419,6 +1774,7 @@ mod tests {
             mode: "demo".to_string(),
             market_contract: "cc".repeat(32),
             mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         };

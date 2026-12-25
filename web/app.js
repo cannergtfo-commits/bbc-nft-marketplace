@@ -36,6 +36,54 @@ function blocksToEta(blocks) {
   return hrs + "h " + rem + "m (" + blocks + " blk)";
 }
 
+function walletOwns(owner) {
+  const w = String(state.walletAddress || "").trim().toLowerCase();
+  const o = String(owner || "").trim().toLowerCase();
+  return Boolean(w && o && w === o);
+}
+
+function offerExpiryHeight(days, hours) {
+  const d = Math.max(0, Number(days) || 0);
+  const h = Math.max(0, Number(hours) || 0);
+  const blocks = Math.round(d * 2880 + h * 120);
+  const clamped = Math.min(86400, Math.max(1, blocks || 2880));
+  return (state.health?.indexed_height || 24850) + clamped;
+}
+
+function sortOffersDesc(offers, key) {
+  return (offers || []).slice().sort((a, b) => {
+    try {
+      const d = BigInt(b[key] || "0") - BigInt(a[key] || "0");
+      if (d > 0n) return 1;
+      if (d < 0n) return -1;
+    } catch (e) {}
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+}
+
+function showOfferFormModal(title, fieldsHtml, onSubmit) {
+  openModal(
+    title,
+    '<div class="form-grid">' +
+      fieldsHtml +
+      '<div style="display:flex;gap:10px;margin-top:8px">' +
+      '<button class="btn-primary" id="offer-form-submit">Continue</button>' +
+      '<button class="btn-secondary" id="offer-form-cancel">Cancel</button>' +
+      "</div></div>"
+  );
+  document.getElementById("offer-form-cancel").onclick = closeModal;
+  document.getElementById("offer-form-submit").onclick = onSubmit;
+}
+
+async function encodeTransferTo(collId, itemId, toAddr) {
+  return apiPost("/api/v1/tx/encode/transfer-nft", {
+    coll_id: collId,
+    item_id: Number(itemId),
+    to: toAddr,
+    amount: "1",
+  });
+}
+
 function bbcToBase(bbcStr) {
   const raw = String(bbcStr || "0").trim();
   if (!/^\d+(\.\d{0,18})?$/.test(raw)) return null;
@@ -1032,6 +1080,124 @@ async function renderAuctions() {
   bindCardClicks(app);
 }
 
+function collectionOffersPanelHtml(c, offers, items) {
+  const sorted = sortOffersDesc(offers, "price_base");
+  const rows = sorted.length
+    ? '<table><thead><tr><th>Offer / item</th><th>Qty left</th><th>Buyer</th><th>Expires</th><th></th></tr></thead><tbody>' +
+      sorted
+        .map((o) => {
+          let actions =
+            '<button class="btn-primary btn-accept-coll-offer" data-id="' +
+            esc(o.id) +
+            '">Accept Offer</button>' +
+            '<button class="btn-secondary btn-cancel-coll-offer" data-id="' +
+            esc(o.id) +
+            '">Cancel</button>';
+          return (
+            "<tr><td><strong>" +
+            esc(o.price_bbc) +
+            " BBC</strong></td><td>" +
+            esc(o.remaining) +
+            " / " +
+            esc(o.quantity) +
+            '</td><td class="mono">' +
+            esc(shortHex(o.buyer)) +
+            "</td><td>#" +
+            esc(o.expires_at) +
+            '</td><td><div class="offer-actions">' +
+            actions +
+            "</div></td></tr>"
+          );
+        })
+        .join("") +
+      "</tbody></table>"
+    : '<div style="color:var(--text-muted)">No active collection offers.</div>';
+  return (
+    '<div class="panel" id="collection-offers-panel"><h3>Collection Offers</h3>' +
+    '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">Escrowed bids for any unique NFT in ' +
+    esc(c.name) +
+    ". Highest offers first. Owners can accept with any NFT they hold in this collection.</p>" +
+    rows +
+    "</div>"
+  );
+}
+
+function bindCollectionOfferActions(c, offers, items) {
+  const makeBtn = document.getElementById("btn-make-coll-offer");
+  if (makeBtn) {
+    makeBtn.onclick = () => {
+      showOfferFormModal(
+        "Make Collection Offer",
+        '<div class="field"><label>Offer amount per NFT (BBC)</label><input id="coll-offer-bbc" type="text" value="5" /></div>' +
+          '<div class="field"><label>Quantity (how many NFTs to buy)</label><input id="coll-offer-qty" type="number" min="1" max="10000" value="1" /></div>' +
+          '<div class="field"><label>Expires in (days)</label><input id="coll-offer-days" type="number" min="0" max="30" value="1" /></div>' +
+          '<div class="field"><label>Expires in (hours)</label><input id="coll-offer-hours" type="number" min="0" max="23" value="0" /></div>',
+        async () => {
+          const bbc = document.getElementById("coll-offer-bbc").value;
+          const base = bbcToBase(bbc);
+          if (!base) return alert("Invalid BBC amount");
+          const qty = Math.max(1, Number(document.getElementById("coll-offer-qty").value) || 1);
+          const exp = offerExpiryHeight(
+            document.getElementById("coll-offer-days").value,
+            document.getElementById("coll-offer-hours").value
+          );
+          const enc = await apiPost("/api/v1/tx/encode/make-collection-offer", {
+            coll_id: c.id,
+            price_base: base,
+            quantity: qty,
+            expires_at: exp,
+          });
+          showTxPayloadModal("Make Collection Offer", enc);
+        }
+      );
+    };
+  }
+  document.querySelectorAll(".btn-cancel-coll-offer").forEach((btn) => {
+    btn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/cancel-collection-offer", {
+        id: Number(btn.dataset.id),
+      });
+      showTxPayloadModal("Cancel Collection Offer #" + btn.dataset.id, enc);
+    };
+  });
+  document.querySelectorAll(".btn-accept-coll-offer").forEach((btn) => {
+    btn.onclick = () => {
+      const offer = (offers || []).find((o) => String(o.id) === String(btn.dataset.id));
+      const owned = (items || []).filter((it) => walletOwns(it.owner));
+      const choices = owned.length ? owned : items || [];
+      if (!offer || !choices.length) return alert("No NFTs found in this collection.");
+      showOfferFormModal(
+        "Accept Collection Offer #" + offer.id,
+        '<p style="margin-top:0;color:var(--text-muted)">Sell one NFT into the ' +
+          esc(offer.price_bbc) +
+          " BBC collection offer. This is a 2-step escrow: prepare, transfer the NFT, then finalize.</p>" +
+          '<div class="field"><label>NFT to sell</label><select id="coll-offer-item">' +
+          choices
+            .map(
+              (it) =>
+                '<option value="' +
+                esc(it.item_id) +
+                '">' +
+                esc(it.name) +
+                " (#" +
+                esc(it.item_id) +
+                ")</option>"
+            )
+            .join("") +
+          "</select></div>",
+        async () => {
+          const itemId = Number(document.getElementById("coll-offer-item").value);
+          const enc = await apiPost("/api/v1/tx/encode/prepare-accept-collection-offer", {
+            offer_id: offer.id,
+            item_id: itemId,
+          });
+          showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc);
+        }
+      );
+    };
+  });
+}
+
 async function renderCollection(collId) {
   setActiveNav("explore");
   const app = document.getElementById("app");
@@ -1099,6 +1265,9 @@ async function renderCollection(collId) {
     '<span class="pill ok">Enforced Royalty: ' + esc((c.enforced_royalty_bps / 100).toFixed(2)) + "%</span>" +
     "</div>" +
     '<p style="margin:0;color:var(--text-muted);max-width:65ch">' + esc(c.description) + "</p>" +
+    '<div class="offer-toolbar" style="margin-top:12px">' +
+    '<button class="btn-primary" id="btn-make-coll-offer">Make Collection Offer</button>' +
+    "</div>" +
     "</div>" +
     '<div class="coll-stats">' +
     "<div><strong>" + esc(c.items_count) + "</strong><span>Items</span></div>" +
@@ -1107,6 +1276,8 @@ async function renderCollection(collId) {
     "<div><strong>" + esc(c.volume_bbc) + " BBC</strong><span>Volume</span></div>" +
     "</div>" +
     "</div></div>" +
+
+    collectionOffersPanelHtml(c, data.collection_offers || [], allItems) +
 
     '<div class="collection-layout">' +
     '<aside class="sidebar">' +
@@ -1133,6 +1304,7 @@ async function renderCollection(collId) {
     navigator.clipboard.writeText(c.id);
     document.getElementById("copy-coll-id").textContent = "Copied ID!";
   };
+  bindCollectionOfferActions(c, data.collection_offers || [], allItems);
   document.querySelectorAll('input[name="f-status"], #f-max-bbc, #f-trait, #f-sort').forEach((el) => {
     el.addEventListener("input", drawItems);
     el.addEventListener("change", drawItems);
@@ -1147,7 +1319,8 @@ async function renderItem(collId, itemId) {
   app.innerHTML = '<div class="loading-box">Loading item...</div>';
   const data = await apiGet("/api/v1/items/" + encodeURIComponent(collId) + "/" + encodeURIComponent(itemId));
   const it = data.item;
-  const offers = data.offers || [];
+  const offers = sortOffersDesc(data.offers || [], "amount_base");
+  const bestColl = data.best_collection_offer || null;
   const act = data.activity || [];
   const recConf = state.health?.recommended_confirmations || 120;
   const confOk = it.confirmations >= recConf;
@@ -1173,10 +1346,11 @@ async function renderItem(collId, itemId) {
       '<input type="number" id="bid-bbc-input" min="0.001" step="0.1" placeholder="Bid in BBC" style="width:150px;padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);color:var(--text)" />' +
       '<button class="btn-primary" id="btn-place-bid">Place Bid (Encode Tx)</button>' +
       '<button class="btn-secondary" id="btn-settle-auction">Settle Auction</button>' +
+      '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
       "</div>";
   } else {
     actionHtml =
-      '<div style="color:var(--text-muted);margin-bottom:12px">Not currently listed on nft-market.</div>' +
+      '<div style="color:var(--text-muted);margin-bottom:12px">Not currently listed. Anyone can still place an escrowed BBC offer on this NFT.</div>' +
       '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
       '<button class="btn-primary" id="btn-list-item">List for Sale</button>' +
       '<button class="btn-secondary" id="btn-start-auction">Start Auction</button>' +
@@ -1212,11 +1386,28 @@ async function renderItem(collId, itemId) {
     "</div>" +
 
     '<div class="panel">' + actionHtml + "</div>" +
+    (bestColl
+      ? '<div class="offer-best"><h3>Accept Best Collection Offer (' +
+        esc(bestColl.price_bbc) +
+        ' BBC)</h3><p style="margin:0 0 10px;color:var(--text-muted)">Collection offer #' +
+        esc(bestColl.id) +
+        " · " +
+        esc(bestColl.remaining) +
+        " fill(s) remaining. The NFT owner can accept this collection-wide bid.</p>" +
+        '<button class="btn-primary" id="btn-accept-best-coll">Accept Best Collection Offer (' +
+        esc(bestColl.price_bbc) +
+        " BBC)</button></div>"
+      : "") +
 
     '<div class="panel"><h3>Active Offers (' + offers.length + ")</h3>" +
     (offers.length
-      ? '<table><thead><tr><th>Offer</th><th>Buyer</th><th>Expires Block</th><th>ID</th></tr></thead><tbody>' +
-        offers.map((o) => "<tr><td><strong>" + esc(o.amount_bbc) + ' BBC</strong></td><td class="mono">' + esc(shortHex(o.buyer)) + "</td><td>#" + esc(o.expires_at) + "</td><td>#" + esc(o.id) + "</td></tr>").join("") +
+      ? '<table><thead><tr><th>Offer</th><th>Buyer</th><th>Expires Block</th><th>ID</th><th></th></tr></thead><tbody>' +
+        offers.map((o) => {
+          const actions =
+            '<button class="btn-primary btn-accept-offer" data-id="' + esc(o.id) + '">Accept</button>' +
+            '<button class="btn-secondary btn-cancel-offer" data-id="' + esc(o.id) + '">Cancel</button>';
+          return "<tr><td><strong>" + esc(o.amount_bbc) + ' BBC</strong></td><td class="mono">' + esc(shortHex(o.buyer)) + "</td><td>#" + esc(o.expires_at) + "</td><td>#" + esc(o.id) + '</td><td><div class="offer-actions">' + actions + "</div></td></tr>";
+        }).join("") +
         "</tbody></table>"
       : '<div style="color:var(--text-muted)">No active escrowed offers.</div>') +
     "</div>" +
@@ -1266,19 +1457,53 @@ async function renderItem(collId, itemId) {
 
   const offerBtn = document.getElementById("btn-make-offer");
   if (offerBtn) {
-    offerBtn.onclick = async () => {
-      const bbc = prompt("Offer amount in BBC (min 0.001):", "5");
-      if (!bbc) return;
-      const base = bbcToBase(bbc);
-      if (!base) return alert("Invalid BBC amount");
-      const exp = (state.health?.indexed_height || 24850) + 2880;
-      const enc = await apiPost("/api/v1/tx/encode/make-offer", {
-        coll_id: it.coll_id,
+    offerBtn.onclick = () => {
+      showOfferFormModal(
+        "Make Offer on " + it.name,
+        '<p style="margin-top:0;color:var(--text-muted)">Offer BBC for this specific NFT, even if it is not listed.</p>' +
+          '<div class="field"><label>Offer amount (BBC)</label><input id="item-offer-bbc" type="text" value="5" /></div>' +
+          '<div class="field"><label>Expires in (days)</label><input id="item-offer-days" type="number" min="0" max="30" value="1" /></div>' +
+          '<div class="field"><label>Expires in (hours)</label><input id="item-offer-hours" type="number" min="0" max="23" value="0" /></div>',
+        async () => {
+          const bbc = document.getElementById("item-offer-bbc").value;
+          const base = bbcToBase(bbc);
+          if (!base) return alert("Invalid BBC amount");
+          const exp = offerExpiryHeight(
+            document.getElementById("item-offer-days").value,
+            document.getElementById("item-offer-hours").value
+          );
+          const enc = await apiPost("/api/v1/tx/encode/make-offer", {
+            coll_id: it.coll_id,
+            item_id: it.item_id,
+            amount_base: base,
+            expires_at: exp,
+          });
+          showTxPayloadModal("Make Escrowed Offer", enc);
+        }
+      );
+    };
+  }
+
+  document.querySelectorAll(".btn-cancel-offer").forEach((btn) => {
+    btn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/cancel-offer", { id: Number(btn.dataset.id) });
+      showTxPayloadModal("Cancel Offer #" + btn.dataset.id, enc);
+    };
+  });
+  document.querySelectorAll(".btn-accept-offer").forEach((btn) => {
+    btn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/prepare-accept-offer", { id: Number(btn.dataset.id) });
+      showTxPayloadModal("Step 1/3: Prepare Accept Offer #" + btn.dataset.id, enc);
+    };
+  });
+  const bestBtn = document.getElementById("btn-accept-best-coll");
+  if (bestBtn && bestColl) {
+    bestBtn.onclick = async () => {
+      const enc = await apiPost("/api/v1/tx/encode/prepare-accept-collection-offer", {
+        offer_id: bestColl.id,
         item_id: it.item_id,
-        amount_base: base,
-        expires_at: exp,
       });
-      showTxPayloadModal("Make Escrowed Offer", enc);
+      showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc);
     };
   }
 
@@ -1843,9 +2068,18 @@ async function renderAccount(addr) {
   const app = document.getElementById("app");
   app.innerHTML = '<div class="loading-box">Loading account...</div>';
   const data = await apiGet("/api/v1/account/" + encodeURIComponent(addr));
+  const itemOffers = data.active_offers || [];
+  const collOffers = data.active_collection_offers || [];
   app.innerHTML =
     '<div class="section-head"><h2>Account <span class="mono">' + esc(shortHex(data.address)) + '</span></h2>' +
-    '<button class="btn-primary" id="btn-withdraw">Encode withdraw() Tx</button></div>' +
+    '<div class="offer-actions">' +
+    '<button class="btn-primary" id="btn-withdraw">Withdraw Market BBC</button>' +
+    '<button class="btn-secondary" id="btn-withdraw-offers">Withdraw Collection-Offer BBC</button>' +
+    "</div></div>" +
+    '<div class="panel"><h3>Withdrawable BBC</h3>' +
+    '<div class="kv-row"><span>nft-market pending</span><span>' + esc(data.pending_market_bbc || "0") + " BBC</span></div>" +
+    '<div class="kv-row"><span>collection-offers pending</span><span>' + esc(data.pending_offers_bbc || "0") + " BBC</span></div>" +
+    "</div>" +
     "<h3>Owned Items (" + data.owned_items.length + ")</h3>" +
     '<div class="card-grid">' +
     (data.owned_items.length
@@ -1861,12 +2095,80 @@ async function renderAccount(addr) {
           })
         ).join("")
       : '<div class="loading-box">No items owned by this address.</div>') +
+    "</div>" +
+    '<div class="panel"><h3>Your Individual Offers (' + itemOffers.length + ")</h3>" +
+    (itemOffers.length
+      ? '<table><thead><tr><th>Item</th><th>Amount</th><th>Expires</th><th></th></tr></thead><tbody>' +
+        itemOffers
+          .map(
+            (o) =>
+              '<tr class="clickable" data-href="#item/' +
+              esc(o.coll_id) +
+              "/" +
+              esc(o.item_id) +
+              '"><td>#' +
+              esc(o.item_id) +
+              "</td><td>" +
+              esc(o.amount_bbc) +
+              " BBC</td><td>#" +
+              esc(o.expires_at) +
+              '</td><td><button class="btn-secondary btn-cancel-offer" data-id="' +
+              esc(o.id) +
+              '">Cancel</button></td></tr>'
+          )
+          .join("") +
+        "</tbody></table>"
+      : '<div style="color:var(--text-muted)">No active individual offers.</div>') +
+    "</div>" +
+    '<div class="panel"><h3>Your Collection Offers (' + collOffers.length + ")</h3>" +
+    (collOffers.length
+      ? '<table><thead><tr><th>Collection</th><th>Per item</th><th>Remaining</th><th></th></tr></thead><tbody>' +
+        collOffers
+          .map(
+            (o) =>
+              '<tr class="clickable" data-href="#collection/' +
+              esc(o.coll_id) +
+              '"><td>' +
+              esc(o.coll_name) +
+              "</td><td>" +
+              esc(o.price_bbc) +
+              " BBC</td><td>" +
+              esc(o.remaining) +
+              " / " +
+              esc(o.quantity) +
+              '</td><td><button class="btn-secondary btn-cancel-coll-offer" data-id="' +
+              esc(o.id) +
+              '">Cancel</button></td></tr>'
+          )
+          .join("") +
+        "</tbody></table>"
+      : '<div style="color:var(--text-muted)">No active collection offers.</div>') +
     "</div>";
   bindCardClicks(app);
   document.getElementById("btn-withdraw").onclick = async () => {
     const enc = await apiPost("/api/v1/tx/encode/withdraw", {});
     showTxPayloadModal("Withdraw Pending BBC Proceeds", enc);
   };
+  document.getElementById("btn-withdraw-offers").onclick = async () => {
+    const enc = await apiPost("/api/v1/tx/encode/withdraw-offers", {});
+    showTxPayloadModal("Withdraw Collection-Offer BBC", enc);
+  };
+  document.querySelectorAll(".btn-cancel-offer").forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      const enc = await apiPost("/api/v1/tx/encode/cancel-offer", { id: Number(btn.dataset.id) });
+      showTxPayloadModal("Cancel Offer #" + btn.dataset.id, enc);
+    };
+  });
+  document.querySelectorAll(".btn-cancel-coll-offer").forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      const enc = await apiPost("/api/v1/tx/encode/cancel-collection-offer", {
+        id: Number(btn.dataset.id),
+      });
+      showTxPayloadModal("Cancel Collection Offer #" + btn.dataset.id, enc);
+    };
+  });
 }
 
 async function renderAgents() {

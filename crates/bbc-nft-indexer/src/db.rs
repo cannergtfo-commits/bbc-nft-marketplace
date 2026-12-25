@@ -1,6 +1,6 @@
 //! SQLite storage layer for the BBC NFT Marketplace indexer.
 
-use crate::codec::{MarketEvent, MintEvent, ONE_BBC, format_bbc};
+use crate::codec::{CollectionOfferEvent, MarketEvent, MintEvent, ONE_BBC, format_bbc};
 use crate::ipfs::media_proxy_url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -19,7 +19,9 @@ pub struct HealthDto {
     pub indexed_height: u64,
     pub recommended_confirmations: u64,
     pub market_contract: String,
+    pub offers_contract: String,
     pub contract_code_hash: &'static str,
+    pub offers_code_hash: &'static str,
     pub notice: &'static str,
 }
 
@@ -32,6 +34,7 @@ pub struct StatsDto {
     pub active_listings: i64,
     pub active_auctions: i64,
     pub active_offers: i64,
+    pub active_collection_offers: i64,
     pub total_sales: i64,
     pub total_volume_bbc: String,
     pub protocol_fee_bps: u16,
@@ -160,6 +163,21 @@ pub struct OfferDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct CollectionOfferDto {
+    pub id: u64,
+    pub coll_id: String,
+    pub coll_name: String,
+    pub buyer: String,
+    pub price_base: String,
+    pub price_bbc: String,
+    pub quantity: u64,
+    pub remaining: u64,
+    pub expires_at: u64,
+    pub status: String,
+    pub created_height: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ActivityDto {
     pub id: i64,
     pub event_type: String,
@@ -180,12 +198,16 @@ pub struct ActivityDto {
 pub struct CollectionDetailDto {
     pub collection: CollectionDto,
     pub items: Vec<ItemDto>,
+    pub collection_offers: Vec<CollectionOfferDto>,
+    pub best_collection_offer: Option<CollectionOfferDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ItemDetailDto {
     pub item: ItemDto,
     pub offers: Vec<OfferDto>,
+    pub collection_offers: Vec<CollectionOfferDto>,
+    pub best_collection_offer: Option<CollectionOfferDto>,
     pub activity: Vec<ActivityDto>,
 }
 
@@ -195,6 +217,11 @@ pub struct AccountDto {
     pub owned_items: Vec<ItemDto>,
     pub active_listings: Vec<ListingDto>,
     pub active_offers: Vec<OfferDto>,
+    pub active_collection_offers: Vec<CollectionOfferDto>,
+    pub pending_market_base: String,
+    pub pending_market_bbc: String,
+    pub pending_offers_base: String,
+    pub pending_offers_bbc: String,
     pub activity: Vec<ActivityDto>,
 }
 
@@ -338,6 +365,31 @@ impl Db {
                 status TEXT NOT NULL,
                 created_height INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS collection_offers (
+                id INTEGER PRIMARY KEY,
+                coll_id TEXT NOT NULL,
+                buyer TEXT NOT NULL,
+                price_base TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                remaining INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS collection_offer_intents (
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                offer_id INTEGER NOT NULL,
+                seller TEXT NOT NULL,
+                status TEXT NOT NULL,
+                PRIMARY KEY (coll_id, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS pending_balances (
+                contract TEXT NOT NULL,
+                addr TEXT NOT NULL,
+                amount_base TEXT NOT NULL,
+                PRIMARY KEY (contract, addr)
+            );
             CREATE TABLE IF NOT EXISTS activity (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
@@ -370,6 +422,8 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status, coll_id);
             CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions(status, end_height);
             CREATE INDEX IF NOT EXISTS idx_activity_height ON activity(block_height DESC);
+            CREATE INDEX IF NOT EXISTS idx_collection_offers_coll ON collection_offers(coll_id, status);
+            CREATE INDEX IF NOT EXISTS idx_offers_item ON offers(coll_id, item_id, status);
             ",
         )?;
         // Pre-release databases created before the placeholder columns existed: add them.
@@ -508,6 +562,9 @@ impl Db {
         tx.execute("DELETE FROM listings", [])?;
         tx.execute("DELETE FROM auctions", [])?;
         tx.execute("DELETE FROM offers", [])?;
+        tx.execute("DELETE FROM collection_offers", [])?;
+        tx.execute("DELETE FROM collection_offer_intents", [])?;
+        tx.execute("DELETE FROM pending_balances", [])?;
         tx.execute("DELETE FROM activity", [])?;
         // N-1: placeholder collections/items are derived from market events, so drop them and
         // let the replay recreate exactly the ones the surviving events reference.
@@ -541,6 +598,9 @@ impl Db {
                     Self::apply_market_event_on(tx, &ev, h, &txid)?;
                 } else if let Some(ev) = crate::codec::decode_mint_event(&topic, &data) {
                     Self::apply_mint_event_on(tx, &ev, h, &txid)?;
+                } else if let Some(ev) = crate::codec::decode_collection_offer_event(&topic, &data)
+                {
+                    Self::apply_collection_offer_event_on(tx, &ev, h, &txid)?;
                 }
             }
         }
@@ -581,6 +641,9 @@ impl Db {
                 Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
             } else if let Some(ev) = crate::codec::decode_mint_event(&l.topic, &l.data) {
                 Self::apply_mint_event_on(&tx, &ev, l.height, &l.txid)?;
+            } else if let Some(ev) = crate::codec::decode_collection_offer_event(&l.topic, &l.data)
+            {
+                Self::apply_collection_offer_event_on(&tx, &ev, l.height, &l.txid)?;
             }
         }
         tx.execute(
@@ -609,6 +672,16 @@ impl Db {
         txid: &str,
     ) -> Result<(), rusqlite::Error> {
         Self::apply_market_event_on(&self.conn, ev, block_height, txid)
+    }
+
+    #[cfg(test)]
+    pub fn apply_collection_offer_event(
+        &self,
+        ev: &CollectionOfferEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        Self::apply_collection_offer_event_on(&self.conn, ev, block_height, txid)
     }
 
     /// N-1: make sure a collections row exists for coll_id. Live mode only sees market-contract
@@ -914,7 +987,7 @@ impl Db {
                 amount_base,
                 expires_at,
             } => {
-                // The bidder is not the owner; record the item with an unknown owner for now.
+                // Offers work on unlisted / newly minted NFTs; record a placeholder if needed.
                 Self::ensure_item_on(conn, coll_id, *item_id, "", "", h)?;
                 conn.execute(
                     "INSERT OR REPLACE INTO offers(id, coll_id, item_id, buyer, amount_base, expires_at, status, created_height)
@@ -929,8 +1002,23 @@ impl Db {
                         h
                     ],
                 )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Offer', ?1, ?2, ?3, '', ?4, ?5, ?6)",
+                    params![coll_id, item_key(*item_id), buyer, amount_base, h, txid],
+                )?;
             }
             MarketEvent::OfferCancelled { offer_id } => {
+                if let Some((buyer, amount)) = conn
+                    .query_row(
+                        "SELECT buyer, amount_base FROM offers WHERE id = ?1",
+                        params![i64::try_from(*offer_id).unwrap_or(0)],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                {
+                    Self::credit_pending_on(conn, "market", &buyer, &amount)?;
+                }
                 conn.execute(
                     "UPDATE offers SET status = 'cancelled' WHERE id = ?1",
                     params![i64::try_from(*offer_id).unwrap_or(0)],
@@ -977,6 +1065,232 @@ impl Db {
                         txid
                     ],
                 )?;
+                let proceeds = parse_base_or_zero(price_base)
+                    .saturating_sub(parse_base_or_zero(royalty_base))
+                    .saturating_sub(parse_base_or_zero(fee_base));
+                Self::credit_pending_on(conn, "market", seller, &proceeds.to_string())?;
+                Self::credit_pending_on(conn, "market", creator, royalty_base)?;
+            }
+            MarketEvent::OfferIntentSet { .. } | MarketEvent::OfferIntentCancelled { .. } => {}
+            MarketEvent::Withdrawn { addr, amount_base } => {
+                Self::debit_pending_on(conn, "market", addr, amount_base)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn credit_pending_on(
+        conn: &Connection,
+        contract: &str,
+        addr: &str,
+        amount_base: &str,
+    ) -> Result<(), rusqlite::Error> {
+        if addr.is_empty() || addr.chars().all(|c| c == '0') {
+            return Ok(());
+        }
+        let add = parse_base_or_zero(amount_base);
+        if add == 0 {
+            return Ok(());
+        }
+        let cur: String = conn
+            .query_row(
+                "SELECT amount_base FROM pending_balances WHERE contract = ?1 AND addr = ?2",
+                params![contract, addr],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "0".to_string());
+        let next = parse_base_or_zero(&cur).saturating_add(add);
+        conn.execute(
+            "INSERT INTO pending_balances(contract, addr, amount_base) VALUES(?1, ?2, ?3)
+             ON CONFLICT(contract, addr) DO UPDATE SET amount_base = excluded.amount_base",
+            params![contract, addr, next.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn debit_pending_on(
+        conn: &Connection,
+        contract: &str,
+        addr: &str,
+        amount_base: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let sub = parse_base_or_zero(amount_base);
+        let cur: String = conn
+            .query_row(
+                "SELECT amount_base FROM pending_balances WHERE contract = ?1 AND addr = ?2",
+                params![contract, addr],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "0".to_string());
+        let next = parse_base_or_zero(&cur).saturating_sub(sub);
+        if next == 0 {
+            conn.execute(
+                "DELETE FROM pending_balances WHERE contract = ?1 AND addr = ?2",
+                params![contract, addr],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO pending_balances(contract, addr, amount_base) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(contract, addr) DO UPDATE SET amount_base = excluded.amount_base",
+                params![contract, addr, next.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn pending_of(&self, contract: &str, addr: &str) -> Result<u128, rusqlite::Error> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT amount_base FROM pending_balances WHERE contract = ?1 AND addr = ?2",
+                params![contract, addr],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.map(|s| parse_base_or_zero(&s)).unwrap_or(0))
+    }
+
+    fn apply_collection_offer_event_on(
+        conn: &Connection,
+        ev: &CollectionOfferEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let h = i64::try_from(block_height).unwrap_or(i64::MAX);
+        match ev {
+            CollectionOfferEvent::Init { .. } => {}
+            CollectionOfferEvent::Made {
+                offer_id,
+                buyer,
+                coll_id,
+                price_base,
+                quantity,
+                expires_at,
+            } => {
+                Self::ensure_collection_on(conn, coll_id, h)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO collection_offers(id, coll_id, buyer, price_base, quantity, remaining, expires_at, status, created_height)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, 'active', ?7)",
+                    params![
+                        i64::try_from(*offer_id).unwrap_or(0),
+                        coll_id,
+                        buyer,
+                        price_base,
+                        i64::try_from(*quantity).unwrap_or(0),
+                        i64::try_from(*expires_at).unwrap_or(0),
+                        h
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('CollectionOffer', ?1, '0', ?2, '', ?3, ?4, ?5)",
+                    params![coll_id, buyer, price_base, h, txid],
+                )?;
+            }
+            CollectionOfferEvent::Intent {
+                offer_id,
+                seller,
+                coll_id,
+                item_id,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO collection_offer_intents(coll_id, item_id, offer_id, seller, status)
+                     VALUES(?1, ?2, ?3, ?4, 'pending')",
+                    params![
+                        coll_id,
+                        item_key(*item_id),
+                        i64::try_from(*offer_id).unwrap_or(0),
+                        seller
+                    ],
+                )?;
+            }
+            CollectionOfferEvent::Filled {
+                offer_id,
+                seller,
+                buyer,
+                coll_id,
+                item_id,
+                price_base,
+                royalty_base,
+                fee_base,
+                creator,
+                remaining,
+            } => {
+                Self::ensure_item_on(conn, coll_id, *item_id, seller, seller, h)?;
+                Self::note_collection_creator_on(conn, coll_id, creator)?;
+                let status = if *remaining == 0 { "filled" } else { "active" };
+                conn.execute(
+                    "UPDATE collection_offers SET remaining = ?1, status = ?2 WHERE id = ?3",
+                    params![
+                        i64::try_from(*remaining).unwrap_or(0),
+                        status,
+                        i64::try_from(*offer_id).unwrap_or(0)
+                    ],
+                )?;
+                conn.execute(
+                    "DELETE FROM collection_offer_intents WHERE coll_id = ?1 AND item_id = ?2",
+                    params![coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "UPDATE items SET base_owner = owner WHERE coll_id = ?1 AND item_id = ?2 AND base_owner = '' AND owner <> ''",
+                    params![coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                    params![buyer, coll_id, item_key(*item_id)],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, royalty_base, fee_base, block_height, txid)
+                     VALUES('CollectionOfferSale', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        coll_id,
+                        item_key(*item_id),
+                        seller,
+                        buyer,
+                        price_base,
+                        royalty_base,
+                        fee_base,
+                        h,
+                        txid
+                    ],
+                )?;
+                let proceeds = parse_base_or_zero(price_base)
+                    .saturating_sub(parse_base_or_zero(royalty_base))
+                    .saturating_sub(parse_base_or_zero(fee_base));
+                Self::credit_pending_on(conn, "offers", seller, &proceeds.to_string())?;
+                Self::credit_pending_on(conn, "offers", creator, royalty_base)?;
+            }
+            CollectionOfferEvent::Canceled {
+                offer_id,
+                remaining: _,
+                refund_base,
+            } => {
+                if let Some(buyer) = conn
+                    .query_row(
+                        "SELECT buyer FROM collection_offers WHERE id = ?1",
+                        params![i64::try_from(*offer_id).unwrap_or(0)],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    Self::credit_pending_on(conn, "offers", &buyer, refund_base)?;
+                }
+                conn.execute(
+                    "UPDATE collection_offers SET status = 'cancelled', remaining = 0 WHERE id = ?1",
+                    params![i64::try_from(*offer_id).unwrap_or(0)],
+                )?;
+            }
+            CollectionOfferEvent::IntentCanceled { coll_id, item_id } => {
+                conn.execute(
+                    "DELETE FROM collection_offer_intents WHERE coll_id = ?1 AND item_id = ?2",
+                    params![coll_id, item_key(*item_id)],
+                )?;
+            }
+            CollectionOfferEvent::Withdraw { addr, amount_base } => {
+                Self::debit_pending_on(conn, "offers", addr, amount_base)?;
             }
         }
         Ok(())
@@ -1127,8 +1441,13 @@ impl Db {
             [],
             |r| r.get(0),
         )?;
+        let active_collection_offers: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM collection_offers WHERE status = 'active' AND remaining > 0",
+            [],
+            |r| r.get(0),
+        )?;
         let mut stmt = self.conn.prepare(
-            "SELECT amount_base FROM activity WHERE event_type IN ('Sale', 'AuctionSale', 'OfferSale')",
+            "SELECT amount_base FROM activity WHERE event_type IN ('Sale', 'AuctionSale', 'OfferSale', 'CollectionOfferSale')",
         )?;
         let mut total_vol = 0u128;
         let mut total_sales = 0i64;
@@ -1146,6 +1465,7 @@ impl Db {
             active_listings,
             active_auctions,
             active_offers,
+            active_collection_offers,
             total_sales,
             total_volume_bbc: format_bbc(total_vol),
             protocol_fee_bps: 0,
@@ -1177,7 +1497,7 @@ impl Db {
             }
         }
         let mut a_stmt = self.conn.prepare(
-            "SELECT amount_base FROM activity WHERE coll_id = ?1 AND event_type IN ('Sale', 'AuctionSale', 'OfferSale')",
+            "SELECT amount_base FROM activity WHERE coll_id = ?1 AND event_type IN ('Sale', 'AuctionSale', 'OfferSale', 'CollectionOfferSale')",
         )?;
         let mut vol = 0u128;
         let mut sales = 0i64;
@@ -1311,7 +1631,14 @@ impl Db {
             sales_count,
         };
         let items = self.list_items_for_collection(coll_id)?;
-        Ok(Some(CollectionDetailDto { collection, items }))
+        let collection_offers = self.list_collection_offers(Some(coll_id), None, MAX_LIST_LIMIT)?;
+        let best_collection_offer = collection_offers.first().cloned();
+        Ok(Some(CollectionDetailDto {
+            collection,
+            items,
+            collection_offers,
+            best_collection_offer,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1474,10 +1801,14 @@ impl Db {
             muri, iuri,
         )?;
         let offers = self.list_offers(Some(coll_id), Some(item_id), MAX_LIST_LIMIT)?;
+        let collection_offers = self.list_collection_offers(Some(coll_id), None, MAX_LIST_LIMIT)?;
+        let best_collection_offer = collection_offers.first().cloned();
         let activity = self.list_activity(Some(coll_id), Some(item_id), 50)?;
         Ok(Some(ItemDetailDto {
             item,
             offers,
+            collection_offers,
+            best_collection_offer,
             activity,
         }))
     }
@@ -1674,6 +2005,57 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn list_collection_offers(
+        &self,
+        coll_filter: Option<&str>,
+        buyer_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CollectionOfferDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
+             FROM collection_offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE o.status = 'active' AND o.remaining > 0
+               AND (?1 IS NULL OR o.coll_id = ?1)
+               AND (?2 IS NULL OR o.buyer = ?2)",
+        )?;
+        let mut rows = stmt
+            .query_map(params![coll_filter, buyer_filter], |r| {
+                let price_base: String = r.get(4)?;
+                Ok(CollectionOfferDto {
+                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    coll_id: r.get(1)?,
+                    coll_name: r.get(2)?,
+                    buyer: r.get(3)?,
+                    price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+                    price_base,
+                    quantity: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    remaining: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                    expires_at: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    status: r.get(8)?,
+                    created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by(|a, b| {
+            parse_base_or_zero(&b.price_base)
+                .cmp(&parse_base_or_zero(&a.price_base))
+                .then(b.id.cmp(&a.id))
+        });
+        rows.truncate(usize::try_from(clamp_list_limit(Some(limit))).unwrap_or(100));
+        Ok(rows)
+    }
+
+    pub fn best_collection_offer(
+        &self,
+        coll_id: &str,
+    ) -> Result<Option<CollectionOfferDto>, rusqlite::Error> {
+        Ok(self
+            .list_collection_offers(Some(coll_id), None, 1)?
+            .into_iter()
+            .next())
+    }
+
     pub fn list_activity(
         &self,
         coll_filter: Option<&str>,
@@ -1777,6 +2159,10 @@ impl Db {
             .into_iter()
             .filter(|o| o.buyer == addr)
             .collect();
+        let active_collection_offers =
+            self.list_collection_offers(None, Some(addr), MAX_LIST_LIMIT)?;
+        let pending_market = self.pending_of("market", addr)?;
+        let pending_offers = self.pending_of("offers", addr)?;
         let activity: Vec<ActivityDto> = self
             .list_activity(None, None, 100)?
             .into_iter()
@@ -1787,6 +2173,11 @@ impl Db {
             owned_items,
             active_listings,
             active_offers,
+            active_collection_offers,
+            pending_market_bbc: format_bbc(pending_market),
+            pending_market_base: pending_market.to_string(),
+            pending_offers_bbc: format_bbc(pending_offers),
+            pending_offers_base: pending_offers.to_string(),
             activity,
         })
     }
@@ -2501,6 +2892,17 @@ impl Db {
             ("Bid", c1, 2, alice, "", 14, 0, 24820, "tx_demo_bid_06"),
             ("Bid", c2, 101, carol, "", 8, 0, 24835, "tx_demo_bid_07"),
             ("Offer", c1, 1, carol, "", 11, 0, 24840, "tx_demo_offer_08"),
+            (
+                "CollectionOffer",
+                c1,
+                0,
+                bob,
+                "",
+                8,
+                0,
+                24842,
+                "tx_demo_coll_offer_09",
+            ),
         ];
         for (ev, cid, iid, from, to, amt_bbc, roy_tenths, h, txid) in acts {
             let amt = amt_bbc.saturating_mul(ONE_BBC).to_string();
@@ -2511,7 +2913,80 @@ impl Db {
                 params![ev, cid, iid, from, to, amt, roy, h, txid],
             )?;
         }
+        // Collection-wide offers (price per item, remaining quantity).
+        let coll_offers = [
+            (
+                1i64,
+                c1,
+                bob,
+                (8u128.saturating_mul(ONE_BBC)).to_string(),
+                2i64,
+                2i64,
+                25600i64,
+            ),
+            (
+                2,
+                c1,
+                carol,
+                (9u128.saturating_mul(ONE_BBC)).to_string(),
+                1,
+                1,
+                25700,
+            ),
+            (
+                3,
+                c2,
+                alice,
+                (4u128.saturating_mul(ONE_BBC)).to_string(),
+                3,
+                3,
+                25550,
+            ),
+            (
+                4,
+                "5555555555555555555555555555555555555555555555555555555555555555",
+                carol,
+                (2u128.saturating_mul(ONE_BBC)).to_string(),
+                1,
+                1,
+                25850,
+            ),
+        ];
+        for (id, cid, buyer, price, qty, rem, exp) in coll_offers {
+            self.conn.execute(
+                "INSERT INTO collection_offers(id, coll_id, buyer, price_base, quantity, remaining, expires_at, status, created_height)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 24820)",
+                params![id, cid, buyer, price, qty, rem, exp],
+            )?;
+        }
+
         self.seed_imperial_tesserae_demo()?;
+
+        // Individual offer on an unlisted Imperial Tesserae NFT.
+        self.conn.execute(
+            "INSERT INTO offers(id, coll_id, item_id, buyer, amount_base, expires_at, status, created_height)
+             VALUES(5, ?1, '17', ?2, ?3, 25900, 'active', 24844)",
+            params![
+                "5555555555555555555555555555555555555555555555555555555555555555",
+                carol,
+                (3u128.saturating_mul(ONE_BBC)).to_string()
+            ],
+        )?;
+
+        // Demo withdrawable balances.
+        self.conn.execute(
+            "INSERT INTO pending_balances(contract, addr, amount_base) VALUES
+             ('market', ?1, ?2),
+             ('offers', ?1, ?3),
+             ('offers', ?4, ?5)",
+            params![
+                alice,
+                (2u128.saturating_mul(ONE_BBC)).to_string(),
+                (ONE_BBC + ONE_BBC / 2).to_string(),
+                bob,
+                (8u128.saturating_mul(ONE_BBC)).to_string()
+            ],
+        )?;
         Ok(())
     }
 
@@ -2640,7 +3115,7 @@ fn value_text(v: &rusqlite::types::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{MarketEvent, MintEvent};
+    use crate::codec::{CollectionOfferEvent, MarketEvent, MintEvent};
 
     fn coll() -> String {
         hex::encode([0xc1; 32])
@@ -2737,6 +3212,67 @@ mod tests {
     }
 
     #[test]
+    fn collection_offer_events_project_and_fill() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let coll = hex::encode([0x11; 32]);
+        let buyer = hex::encode([0xb1; 32]);
+        let seller = hex::encode([0xa1; 32]);
+        assert!(db.insert_test_item(&coll, 7, &seller).is_ok());
+        assert!(
+            db.apply_collection_offer_event(
+                &CollectionOfferEvent::Made {
+                    offer_id: 1,
+                    buyer: buyer.clone(),
+                    coll_id: coll.clone(),
+                    price_base: "2000000000000000000".to_string(),
+                    quantity: 1,
+                    expires_at: 300,
+                },
+                20,
+                "t-made",
+            )
+            .is_ok()
+        );
+        let listed = db
+            .list_collection_offers(Some(&coll), None, 10)
+            .unwrap_or_default();
+        assert_eq!(listed.first().map(|o| o.id), Some(1));
+        assert!(
+            db.apply_collection_offer_event(
+                &CollectionOfferEvent::Filled {
+                    offer_id: 1,
+                    seller: seller.clone(),
+                    buyer: buyer.clone(),
+                    coll_id: coll.clone(),
+                    item_id: 7,
+                    price_base: "2000000000000000000".to_string(),
+                    royalty_base: "0".to_string(),
+                    fee_base: "0".to_string(),
+                    creator: String::new(),
+                    remaining: 0,
+                },
+                21,
+                "t-fill",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.list_collection_offers(Some(&coll), None, 10)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        let item = db.get_item(&coll, 7).ok().flatten();
+        assert_eq!(item.map(|d| d.item.owner), Some(buyer.clone()));
+        let acct = db.get_account(&seller).ok();
+        assert_eq!(
+            acct.map(|a| a.pending_offers_base),
+            Some("2000000000000000000".to_string())
+        );
+    }
+
+    #[test]
     fn l5_list_limits_are_clamped() {
         assert_eq!(clamp_list_limit(None), 100);
         assert_eq!(clamp_list_limit(Some(0)), 1);
@@ -2749,6 +3285,28 @@ mod tests {
         assert_eq!(db.list_listings(None, 3).map(|v| v.len()).ok(), Some(3));
         assert_eq!(db.list_auctions(None, 2).map(|v| v.len()).ok(), Some(2));
         assert_eq!(db.list_collections(1).map(|v| v.len()).ok(), Some(1));
+        let coll = "1111111111111111111111111111111111111111111111111111111111111111";
+        let offers = db
+            .list_collection_offers(Some(coll), None, 10)
+            .unwrap_or_default();
+        assert!(offers.len() >= 2);
+        let first = offers.first().map(|o| parse_base_or_zero(&o.price_base));
+        let second = offers.get(1).map(|o| parse_base_or_zero(&o.price_base));
+        assert!(first.is_some() && second.is_some() && first >= second);
+        let tesserae = db
+            .get_item(
+                "5555555555555555555555555555555555555555555555555555555555555555",
+                17,
+            )
+            .ok()
+            .flatten();
+        assert!(tesserae.as_ref().is_some_and(|d| !d.offers.is_empty()));
+        assert!(
+            tesserae
+                .as_ref()
+                .is_some_and(|d| d.best_collection_offer.is_some())
+        );
+        assert!(tesserae.as_ref().is_some_and(|d| d.item.listing.is_none()));
     }
     fn listing_status(db: &Db, id: u64) -> Option<String> {
         db.conn
