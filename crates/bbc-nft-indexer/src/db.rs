@@ -1,6 +1,7 @@
 //! SQLite storage layer for the BBC NFT Marketplace indexer.
 
-use crate::codec::{MarketEvent, ONE_BBC, format_bbc};
+use crate::codec::{MarketEvent, MintEvent, ONE_BBC, format_bbc};
+use crate::ipfs::media_proxy_url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -72,8 +73,39 @@ pub struct ItemDto {
     pub art_seed: String,
     pub minted_height: u64,
     pub confirmations: u64,
+    pub metadata_uri: String,
+    pub image_url: String,
     pub listing: Option<ListingDto>,
     pub auction: Option<AuctionDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MintRecentDto {
+    pub coll_id: String,
+    pub token_id: u64,
+    pub name: String,
+    pub owner: String,
+    pub image_url: String,
+    pub metadata_uri: String,
+    pub traits: serde_json::Value,
+    pub minted_height: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MintStatusDto {
+    pub collection_id: String,
+    pub collection_name: String,
+    pub mint_contract: String,
+    pub price_base: String,
+    pub price_bbc: String,
+    pub minted: u64,
+    pub max_supply: u64,
+    pub remaining: u64,
+    pub sale_active: bool,
+    pub base_uri: String,
+    pub provenance: String,
+    pub mint_code_hash: &'static str,
+    pub recent_mints: Vec<MintRecentDto>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -237,7 +269,9 @@ impl Db {
                 metadata_hash TEXT NOT NULL,
                 art_seed TEXT NOT NULL DEFAULT '',
                 created_height INTEGER NOT NULL DEFAULT 0,
-                placeholder INTEGER NOT NULL DEFAULT 0
+                placeholder INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT '',
+                base_uri TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS items (
                 coll_id TEXT NOT NULL,
@@ -253,7 +287,20 @@ impl Db {
                 minted_height INTEGER NOT NULL DEFAULT 0,
                 base_owner TEXT NOT NULL DEFAULT '',
                 placeholder INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL DEFAULT '',
+                metadata_uri TEXT NOT NULL DEFAULT '',
+                image_uri TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (coll_id, item_id)
+            );
+            CREATE TABLE IF NOT EXISTS mint_state (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ipfs_cache (
+                uri TEXT PRIMARY KEY,
+                body BLOB NOT NULL,
+                content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                fetched_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS listings (
                 id INTEGER PRIMARY KEY,
@@ -325,17 +372,49 @@ impl Db {
         )?;
         // Pre-release databases created before the placeholder columns existed: add them.
         for table in ["collections", "items"] {
-            let has: bool = {
+            let names: Vec<String> = {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                let names = stmt
-                    .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                names.iter().any(|n| n == "placeholder")
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
             };
-            if !has {
+            if !names.iter().any(|n| n == "placeholder") {
                 conn.execute_batch(&format!(
                     "ALTER TABLE {table} ADD COLUMN placeholder INTEGER NOT NULL DEFAULT 0"
                 ))?;
+            }
+            if !names.iter().any(|n| n == "origin") {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT ''"
+                ))?;
+            }
+        }
+        {
+            let names: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(collections)")?;
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !names.iter().any(|n| n == "base_uri") {
+                conn.execute_batch(
+                    "ALTER TABLE collections ADD COLUMN base_uri TEXT NOT NULL DEFAULT ''",
+                )?;
+            }
+        }
+        {
+            let names: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(items)")?;
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !names.iter().any(|n| n == "metadata_uri") {
+                conn.execute_batch(
+                    "ALTER TABLE items ADD COLUMN metadata_uri TEXT NOT NULL DEFAULT ''",
+                )?;
+            }
+            if !names.iter().any(|n| n == "image_uri") {
+                conn.execute_batch(
+                    "ALTER TABLE items ADD COLUMN image_uri TEXT NOT NULL DEFAULT ''",
+                )?;
             }
         }
         Ok(Self { conn })
@@ -430,8 +509,15 @@ impl Db {
         tx.execute("DELETE FROM activity", [])?;
         // N-1: placeholder collections/items are derived from market events, so drop them and
         // let the replay recreate exactly the ones the surviving events reference.
-        tx.execute("DELETE FROM items WHERE placeholder = 1", [])?;
-        tx.execute("DELETE FROM collections WHERE placeholder = 1", [])?;
+        tx.execute(
+            "DELETE FROM items WHERE placeholder = 1 OR origin = 'mint'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM collections WHERE placeholder = 1 OR origin = 'mint'",
+            [],
+        )?;
+        tx.execute("DELETE FROM mint_state", [])?;
         tx.execute(
             "UPDATE items SET owner = base_owner WHERE base_owner <> ''",
             [],
@@ -447,11 +533,13 @@ impl Db {
         for (height, txid, topic_hex, data_hex) in rows {
             let topic = crate::codec::parse_hex32(&topic_hex).ok();
             let data = hex::decode(&data_hex).ok();
-            if let (Some(topic), Some(data)) = (topic, data)
-                && let Some(ev) = crate::codec::decode_market_event(&topic, &data)
-            {
+            if let (Some(topic), Some(data)) = (topic, data) {
                 let h = u64::try_from(height).unwrap_or(0);
-                Self::apply_market_event_on(tx, &ev, h, &txid)?;
+                if let Some(ev) = crate::codec::decode_market_event(&topic, &data) {
+                    Self::apply_market_event_on(tx, &ev, h, &txid)?;
+                } else if let Some(ev) = crate::codec::decode_mint_event(&topic, &data) {
+                    Self::apply_mint_event_on(tx, &ev, h, &txid)?;
+                }
             }
         }
         Ok(())
@@ -489,6 +577,8 @@ impl Db {
             )?;
             if let Some(ev) = crate::codec::decode_market_event(&l.topic, &l.data) {
                 Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
+            } else if let Some(ev) = crate::codec::decode_mint_event(&l.topic, &l.data) {
+                Self::apply_mint_event_on(&tx, &ev, l.height, &l.txid)?;
             }
         }
         tx.execute(
@@ -497,6 +587,16 @@ impl Db {
             params![indexed_to.to_string()],
         )?;
         tx.commit()
+    }
+
+    #[cfg(test)]
+    pub fn apply_mint_event(
+        &self,
+        ev: &MintEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        Self::apply_mint_event_on(&self.conn, ev, block_height, txid)
     }
 
     #[cfg(test)]
@@ -880,6 +980,129 @@ impl Db {
         Ok(())
     }
 
+    fn mint_meta_on(conn: &Connection, key: &str, val: &str) -> Result<(), rusqlite::Error> {
+        conn.execute(
+            "INSERT INTO mint_state(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
+    fn apply_mint_event_on(
+        conn: &Connection,
+        ev: &MintEvent,
+        block_height: u64,
+        txid: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let h = i64::try_from(block_height).unwrap_or(i64::MAX);
+        match ev {
+            MintEvent::MintConfigured {
+                treasury,
+                coll_id,
+                mint_price_base,
+                max_supply,
+                royalty_bps,
+            } => {
+                Self::mint_meta_on(conn, "treasury", treasury)?;
+                Self::mint_meta_on(conn, "collection_id", coll_id)?;
+                Self::mint_meta_on(conn, "price_base", mint_price_base)?;
+                Self::mint_meta_on(conn, "max_supply", &max_supply.to_string())?;
+                Self::mint_meta_on(conn, "royalty_bps", &royalty_bps.to_string())?;
+                Self::mint_meta_on(conn, "sale_active", "1")?;
+                conn.execute(
+                    "INSERT INTO collections(id, creator, name, description, flags, royalty_bps, metadata_hash, created_height, placeholder, origin)
+                     VALUES(?1, ?2, ?3, ?4, 0, ?5, '', ?6, 0, 'mint')
+                     ON CONFLICT(id) DO UPDATE SET creator = excluded.creator, royalty_bps = excluded.royalty_bps, origin = 'mint', placeholder = 0",
+                    params![
+                        coll_id,
+                        treasury,
+                        crate::codec::IMPERIAL_NAME,
+                        "Byzantine Gold-Leaf Mosaics. 321 generative mosaics and 12 Mythic 1-of-1 Roman Gods.",
+                        i64::from(*royalty_bps),
+                        h
+                    ],
+                )?;
+            }
+            MintEvent::CollectionCreated {
+                coll_id,
+                name,
+                base_uri,
+            } => {
+                Self::mint_meta_on(conn, "collection_id", coll_id)?;
+                Self::mint_meta_on(conn, "base_uri", base_uri)?;
+                conn.execute(
+                    "INSERT INTO collections(id, creator, name, description, metadata_hash, created_height, placeholder, origin, base_uri)
+                     VALUES(?1, '', ?2, ?3, '', ?4, 0, 'mint', ?5)
+                     ON CONFLICT(id) DO UPDATE SET name = excluded.name, base_uri = excluded.base_uri, origin = 'mint', placeholder = 0",
+                    params![
+                        coll_id,
+                        name,
+                        "Byzantine Gold-Leaf Mosaics. 321 generative mosaics and 12 Mythic 1-of-1 Roman Gods.",
+                        h,
+                        base_uri
+                    ],
+                )?;
+            }
+            MintEvent::Minted {
+                coll_id,
+                token_id,
+                minter,
+                price_base,
+                remaining,
+                metadata_uri,
+            } => {
+                Self::ensure_collection_on(conn, coll_id, h)?;
+                let minted = {
+                    let max_supply = conn
+                        .query_row("SELECT v FROM mint_state WHERE k = 'max_supply'", [], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(crate::codec::IMPERIAL_MAX_SUPPLY);
+                    max_supply.saturating_sub(*remaining)
+                };
+                Self::mint_meta_on(conn, "minted", &minted.to_string())?;
+                Self::mint_meta_on(conn, "remaining", &remaining.to_string())?;
+                Self::mint_meta_on(conn, "collection_id", coll_id)?;
+                let image_uri = format!("{}{}.jpg", crate::codec::IMPERIAL_IMAGE_BASE, token_id);
+                let name = if *token_id >= 322 {
+                    format!("Imperial Tesserae Mythic #{token_id}")
+                } else {
+                    format!("Imperial Tesserae #{token_id}")
+                };
+                conn.execute(
+                    "INSERT INTO items(coll_id, item_id, name, owner, creator, supply, metadata_hash, frozen, traits_json, art_seed, minted_height, base_owner, placeholder, origin, metadata_uri, image_uri)
+                     VALUES(?1, ?2, ?3, ?4, '', '1', '', 1, '[]', ?5, ?6, ?4, 0, 'mint', ?7, ?8)
+                     ON CONFLICT(coll_id, item_id) DO UPDATE SET owner = excluded.owner, name = excluded.name, metadata_uri = excluded.metadata_uri, image_uri = excluded.image_uri, origin = 'mint', placeholder = 0, base_owner = excluded.base_owner",
+                    params![
+                        coll_id,
+                        item_key(*token_id),
+                        name,
+                        minter,
+                        format!("tesserae-{token_id}"),
+                        h,
+                        metadata_uri,
+                        image_uri
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Mint', ?1, ?2, '', ?3, ?4, ?5, ?6)",
+                    params![coll_id, item_key(*token_id), minter, price_base, h, txid],
+                )?;
+            }
+            MintEvent::SalePaused => {
+                Self::mint_meta_on(conn, "sale_active", "0")?;
+            }
+            MintEvent::SaleUnpaused => {
+                Self::mint_meta_on(conn, "sale_active", "1")?;
+            }
+            MintEvent::Withdrawn { .. } => {}
+        }
+        Ok(())
+    }
+
     pub fn get_stats(&self) -> Result<StatsDto, rusqlite::Error> {
         let collections_count: i64 =
             self.conn
@@ -1105,12 +1328,15 @@ impl Db {
         traits_json: String,
         art_seed: String,
         minted_height: u64,
+        metadata_uri: String,
+        image_uri: String,
     ) -> Result<ItemDto, rusqlite::Error> {
         let head = self.indexed_height();
         let confirmations = head.saturating_sub(minted_height).saturating_add(1);
         let listing = self.find_active_listing_for_item(&coll_id, item_id)?;
         let auction = self.find_active_auction_for_item(&coll_id, item_id)?;
         let traits = serde_json::from_str(&traits_json).unwrap_or_else(|_| serde_json::json!([]));
+        let image_url = media_proxy_url(&image_uri).unwrap_or_default();
         Ok(ItemDto {
             coll_id,
             coll_name,
@@ -1127,6 +1353,8 @@ impl Db {
             art_seed,
             minted_height,
             confirmations,
+            metadata_uri,
+            image_url,
             listing,
             auction,
         })
@@ -1134,7 +1362,7 @@ impl Db {
 
     fn list_items_for_collection(&self, coll_id: &str) -> Result<Vec<ItemDto>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
              FROM items i LEFT JOIN collections c ON c.id = i.coll_id
              WHERE i.coll_id = ?1 ORDER BY length(i.item_id) ASC, i.item_id ASC LIMIT ?2",
         )?;
@@ -1154,15 +1382,33 @@ impl Db {
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
-        for (cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh) in
-            rows
+        for (
+            cid,
+            cname,
+            iid,
+            name,
+            owner,
+            creator,
+            supply,
+            mhash,
+            frozen,
+            roy,
+            tjson,
+            seed,
+            mh,
+            muri,
+            iuri,
+        ) in rows
         {
             out.push(self.build_item_dto(
                 cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+                muri, iuri,
             )?);
         }
         Ok(out)
@@ -1176,7 +1422,7 @@ impl Db {
         let row = self
             .conn
             .query_row(
-                "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+                "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
                  FROM items i LEFT JOIN collections c ON c.id = i.coll_id
                  WHERE i.coll_id = ?1 AND i.item_id = ?2",
                 params![coll_id, item_key(item_id)],
@@ -1195,6 +1441,8 @@ impl Db {
                         r.get::<_, String>(10)?,
                         r.get::<_, String>(11)?,
                         u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                        r.get::<_, String>(13)?,
+                        r.get::<_, String>(14)?,
                     ))
                 },
             )
@@ -1213,12 +1461,15 @@ impl Db {
             tjson,
             seed,
             mh,
+            muri,
+            iuri,
         )) = row
         else {
             return Ok(None);
         };
         let item = self.build_item_dto(
             cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+            muri, iuri,
         )?;
         let offers = self.list_offers(Some(coll_id), Some(item_id), MAX_LIST_LIMIT)?;
         let activity = self.list_activity(Some(coll_id), Some(item_id), 50)?;
@@ -1465,7 +1716,7 @@ impl Db {
 
     pub fn get_account(&self, addr: &str) -> Result<AccountDto, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
              FROM items i LEFT JOIN collections c ON c.id = i.coll_id
              WHERE i.owner = ?1 ORDER BY i.minted_height DESC LIMIT ?2",
         )?;
@@ -1485,15 +1736,33 @@ impl Db {
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut owned_items = Vec::with_capacity(rows.len());
-        for (cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh) in
-            rows
+        for (
+            cid,
+            cname,
+            iid,
+            name,
+            owner,
+            creator,
+            supply,
+            mhash,
+            frozen,
+            roy,
+            tjson,
+            seed,
+            mh,
+            muri,
+            iuri,
+        ) in rows
         {
             owned_items.push(self.build_item_dto(
                 cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+                muri, iuri,
             )?);
         }
         let active_listings: Vec<ListingDto> = self
@@ -1537,6 +1806,212 @@ impl Db {
             params![coll_id, item_key(item_id), owner],
         )?;
         Ok(())
+    }
+
+    fn mint_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT v FROM mint_state WHERE k = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn mint_status(&self, mint_contract: &str) -> Result<MintStatusDto, rusqlite::Error> {
+        let max_supply = self
+            .mint_meta("max_supply")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(crate::codec::IMPERIAL_MAX_SUPPLY);
+        let minted = self
+            .mint_meta("minted")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let remaining = self
+            .mint_meta("remaining")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| max_supply.saturating_sub(minted));
+        let price_base = self
+            .mint_meta("price_base")
+            .unwrap_or_else(|| crate::codec::MINT_PRICE_BASE.to_string());
+        let sale_active = self
+            .mint_meta("sale_active")
+            .unwrap_or_else(|| "1".to_string())
+            != "0";
+        let collection_id = self.mint_meta("collection_id").unwrap_or_default();
+        let collection_name = if collection_id.is_empty() {
+            crate::codec::IMPERIAL_NAME.to_string()
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT name FROM collections WHERE id = ?1",
+                    params![collection_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| crate::codec::IMPERIAL_NAME.to_string())
+        };
+        let recent = self.recent_mints(12)?;
+        Ok(MintStatusDto {
+            collection_id,
+            collection_name,
+            mint_contract: mint_contract.to_string(),
+            price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+            price_base,
+            minted,
+            max_supply,
+            remaining,
+            sale_active,
+            base_uri: self
+                .mint_meta("base_uri")
+                .unwrap_or_else(|| crate::codec::IMPERIAL_BASE_URI.to_string()),
+            provenance: crate::codec::IMPERIAL_PROVENANCE.to_string(),
+            mint_code_hash: crate::codec::MINT_CODE_HASH,
+            recent_mints: recent,
+        })
+    }
+
+    pub fn recent_mints(&self, limit: i64) -> Result<Vec<MintRecentDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.coll_id, i.item_id, i.name, i.owner, COALESCE(i.image_uri, ''), COALESCE(i.metadata_uri, ''), i.traits_json, i.minted_height
+             FROM items i WHERE i.origin = 'mint' OR i.origin = 'demo-mint'
+             ORDER BY i.minted_height DESC, length(i.item_id) DESC, i.item_id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![clamp_list_limit(Some(limit))], |r| {
+                let image_uri: String = r.get(4)?;
+                let traits_json: String = r.get(6)?;
+                Ok(MintRecentDto {
+                    coll_id: r.get(0)?,
+                    token_id: parse_item_key(&r.get::<_, String>(1)?),
+                    name: r.get(2)?,
+                    owner: r.get(3)?,
+                    image_url: media_proxy_url(&image_uri).unwrap_or_default(),
+                    metadata_uri: r.get(5)?,
+                    traits: serde_json::from_str(&traits_json)
+                        .unwrap_or_else(|_| serde_json::json!([])),
+                    minted_height: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_recent_items(&self, limit: i64) -> Result<Vec<ItemDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
+             FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+             ORDER BY i.minted_height DESC LIMIT ?1",
+        )?;
+        let rows: Vec<_> = stmt
+            .query_map(params![clamp_list_limit(Some(limit))], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    parse_item_key(&r.get::<_, String>(2)?),
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)? != 0,
+                    u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            cid,
+            cname,
+            iid,
+            name,
+            owner,
+            creator,
+            supply,
+            mhash,
+            frozen,
+            roy,
+            tjson,
+            seed,
+            mh,
+            muri,
+            iuri,
+        ) in rows
+        {
+            out.push(self.build_item_dto(
+                cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
+                muri, iuri,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn cache_get(&self, uri: &str) -> Result<Option<(Vec<u8>, String)>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT body, content_type FROM ipfs_cache WHERE uri = ?1",
+                params![uri],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+    }
+
+    pub fn cache_put(
+        &self,
+        uri: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO ipfs_cache(uri, body, content_type, fetched_at) VALUES(?1, ?2, ?3, strftime('%s','now'))
+             ON CONFLICT(uri) DO UPDATE SET body = excluded.body, content_type = excluded.content_type, fetched_at = excluded.fetched_at",
+            params![uri, body, content_type],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_resolved_metadata(
+        &self,
+        coll_id: &str,
+        item_id: u64,
+        name: &str,
+        traits_json: &str,
+        image_uri: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE items SET name = CASE WHEN ?1 <> '' THEN ?1 ELSE name END,
+                              traits_json = ?2,
+                              image_uri = CASE WHEN ?3 <> '' THEN ?3 ELSE image_uri END
+             WHERE coll_id = ?4 AND item_id = ?5",
+            params![name, traits_json, image_uri, coll_id, item_key(item_id)],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_metadata_uris(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, u64, String)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT coll_id, item_id, metadata_uri FROM items
+             WHERE metadata_uri <> '' AND (traits_json = '[]' OR name LIKE 'Imperial Tesserae%')
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    parse_item_key(&r.get::<_, String>(1)?),
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Deterministic dump of every derived projection (tests compare states across reorgs).
@@ -2031,6 +2506,117 @@ impl Db {
                 params![ev, cid, iid, from, to, amt, roy, h, txid],
             )?;
         }
+        self.seed_imperial_tesserae_demo()?;
+        Ok(())
+    }
+
+    fn seed_imperial_tesserae_demo(&self) -> Result<(), rusqlite::Error> {
+        let coll = "5555555555555555555555555555555555555555555555555555555555555555";
+        let treasury = "a000000000000000000000000000000000000000000000000000000000000099";
+        let alice = "b100000000000000000000000000000000000000000000000000000000000001";
+        let bob = "b200000000000000000000000000000000000000000000000000000000000002";
+        let carol = "b300000000000000000000000000000000000000000000000000000000000003";
+        self.conn.execute(
+            "INSERT INTO collections(id, creator, name, description, flags, royalty_bps, metadata_hash, art_seed, created_height, origin, base_uri)
+             VALUES(?1, ?2, ?3, ?4, 0, 500, ?5, 'imperial-gold', 24820, 'demo-mint', ?6)",
+            params![
+                coll,
+                treasury,
+                crate::codec::IMPERIAL_NAME,
+                "Byzantine Gold-Leaf Mosaics. 321 generative 10-trait mosaics and 12 Mythic 1-of-1 Roman Gods. Mint 1 NFT for 1 BBC.",
+                crate::codec::IMPERIAL_PROVENANCE,
+                crate::codec::IMPERIAL_BASE_URI
+            ],
+        )?;
+        let samples = [
+            (
+                17u64,
+                "Gold Leaf Pantokrator Study",
+                alice,
+                r#"[{"trait_type":"Ground","value":"Gold Leaf"},{"trait_type":"Palette","value":"Imperial Purple"},{"trait_type":"Halo","value":"Radiate"},{"trait_type":"Border","value":"Guilloche"},{"trait_type":"Tessera","value":"Smalti"},{"trait_type":"Motif","value":"Christogram"},{"trait_type":"Age","value":"Justinianic"},{"trait_type":"Light","value":"Candle"},{"trait_type":"Rank","value":"Generative"},{"trait_type":"Edition","value":"17"}]"#,
+                24822i64,
+            ),
+            (
+                88,
+                "Theodora Procession",
+                bob,
+                r#"[{"trait_type":"Ground","value":"Lapis"},{"trait_type":"Palette","value":"Tyrian"},{"trait_type":"Halo","value":"None"},{"trait_type":"Border","value":"Pearl"},{"trait_type":"Tessera","value":"Gold Glass"},{"trait_type":"Motif","value":"Court"},{"trait_type":"Age","value":"Ravenna"},{"trait_type":"Light","value":"Dawn"},{"trait_type":"Rank","value":"Generative"},{"trait_type":"Edition","value":"88"}]"#,
+                24828,
+            ),
+            (
+                204,
+                "Hagia Sophia Dome Fragment",
+                carol,
+                r#"[{"trait_type":"Ground","value":"Gold Leaf"},{"trait_type":"Palette","value":"Emerald"},{"trait_type":"Halo","value":"Cross"},{"trait_type":"Border","value":"Ivy"},{"trait_type":"Tessera","value":"Smalti"},{"trait_type":"Motif","value":"Dome"},{"trait_type":"Age","value":"Macedonian"},{"trait_type":"Light","value":"Oculus"},{"trait_type":"Rank","value":"Generative"},{"trait_type":"Edition","value":"204"}]"#,
+                24833,
+            ),
+            (
+                322,
+                "Jupiter Optimus Maximus",
+                alice,
+                r#"[{"trait_type":"Rank","value":"Mythic"},{"trait_type":"God","value":"Jupiter"},{"trait_type":"Domain","value":"Sky"},{"trait_type":"Attribute","value":"Thunderbolt"},{"trait_type":"Metal","value":"Gold Leaf"}]"#,
+                24841,
+            ),
+            (
+                327,
+                "Minerva of the Aventine",
+                bob,
+                r#"[{"trait_type":"Rank","value":"Mythic"},{"trait_type":"God","value":"Minerva"},{"trait_type":"Domain","value":"Wisdom"},{"trait_type":"Attribute","value":"Aegis"},{"trait_type":"Metal","value":"Gold Leaf"}]"#,
+                24846,
+            ),
+        ];
+        for (id, name, owner, traits, h) in samples {
+            let metadata_uri =
+                crate::codec::token_metadata_uri(crate::codec::IMPERIAL_BASE_URI, id);
+            let image_uri = format!("{}{id}.jpg", crate::codec::IMPERIAL_IMAGE_BASE);
+            self.conn.execute(
+                "INSERT INTO items(coll_id, item_id, name, owner, creator, supply, metadata_hash, frozen, traits_json, art_seed, minted_height, base_owner, origin, metadata_uri, image_uri)
+                 VALUES(?1, ?2, ?3, ?4, ?5, '1', ?6, 1, ?7, ?8, ?9, ?4, 'demo-mint', ?10, ?11)",
+                params![
+                    coll,
+                    id.to_string(),
+                    name,
+                    owner,
+                    treasury,
+                    crate::codec::IMPERIAL_PROVENANCE,
+                    traits,
+                    format!("tesserae-{id}"),
+                    h,
+                    metadata_uri,
+                    image_uri
+                ],
+            )?;
+            self.conn.execute(
+                "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                 VALUES('Mint', ?1, ?2, '', ?3, ?4, ?5, ?6)",
+                params![
+                    coll,
+                    id.to_string(),
+                    owner,
+                    ONE_BBC.to_string(),
+                    h,
+                    format!("tx_demo_mint_{id}")
+                ],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO mint_state(k, v) VALUES
+             ('collection_id', ?1),
+             ('treasury', ?2),
+             ('price_base', ?3),
+             ('max_supply', '333'),
+             ('minted', '5'),
+             ('remaining', '328'),
+             ('sale_active', '1'),
+             ('base_uri', ?4),
+             ('royalty_bps', '500')",
+            params![
+                coll,
+                treasury,
+                ONE_BBC.to_string(),
+                crate::codec::IMPERIAL_BASE_URI
+            ],
+        )?;
         Ok(())
     }
 }
@@ -2049,7 +2635,7 @@ fn value_text(v: &rusqlite::types::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::MarketEvent;
+    use crate::codec::{MarketEvent, MintEvent};
 
     fn coll() -> String {
         hex::encode([0xc1; 32])
@@ -2289,6 +2875,54 @@ mod tests {
         let got = db.get_collection(&last).ok().flatten();
         assert_eq!(got.map(|d| d.collection.name), Some("c504".to_string()));
         assert!(db.get_collection("missing").ok().flatten().is_none());
+    }
+
+    #[test]
+    fn mint_events_create_items_and_reorg_replay_removes_them() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let coll = hex::encode([0x55; 32]);
+        let minter = hex::encode([0xa1; 32]);
+        let uri = "ipfs://bafyexample/7.json";
+        assert!(
+            db.apply_mint_event(
+                &MintEvent::CollectionCreated {
+                    coll_id: coll.clone(),
+                    name: "Imperial Tesserae".to_string(),
+                    base_uri: crate::codec::IMPERIAL_BASE_URI.to_string(),
+                },
+                10,
+                "t0",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.apply_mint_event(
+                &MintEvent::Minted {
+                    coll_id: coll.clone(),
+                    token_id: 7,
+                    minter: minter.clone(),
+                    price_base: ONE_BBC.to_string(),
+                    remaining: 332,
+                    metadata_uri: uri.to_string(),
+                },
+                11,
+                "t1",
+            )
+            .is_ok()
+        );
+        let item = db.get_item(&coll, 7).ok().flatten();
+        assert_eq!(item.as_ref().map(|d| d.item.owner.clone()), Some(minter));
+        assert!(
+            item.as_ref()
+                .is_some_and(|d| d.item.metadata_uri == uri && !d.item.image_url.is_empty())
+        );
+        let status = db.mint_status("rbbc1qmint").ok();
+        assert_eq!(status.as_ref().map(|s| s.minted), Some(1));
+        // Rebuild from empty raw events drops mint-derived rows.
+        assert!(db.rollback_to_ancestor(None).is_ok());
+        assert!(db.get_item(&coll, 7).ok().flatten().is_none());
     }
 
     #[test]

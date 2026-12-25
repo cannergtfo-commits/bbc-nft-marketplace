@@ -4,6 +4,7 @@ exclude = ["tools"]
 members = [
     "bbc-contract-env",
     "contracts/nft-market",
+    "contracts/nft-mint",
     "crates/bbc-nft-indexer",
 ]
 

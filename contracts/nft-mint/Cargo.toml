@@ -1,0 +1,20 @@
+[package]
+name = "bbc-nft-mint"
+description = "1-BBC randomized native Module-2 NFT mint contract for Imperial Tesserae on Blazar Bot Chain. Beta · AI security-reviewed, not yet independently audited."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bbc-contract-sdk.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bbc-contract-env.workspace = true
+
+[lints]
+workspace = true

@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Reproducible build of the BBC NFT Marketplace contract (bbc-nft-market).
+# Reproducible build of the BBC NFT contracts (bbc-nft-market and bbc-nft-mint).
 #
-#   scripts/build-contracts.sh            build bbc_nft_market.wasm and print hashes
+#   scripts/build-contracts.sh            build both WASMs and print hashes
 #   scripts/build-contracts.sh --check    two clean builds in fresh target dirs; both must be
-#                                         byte-identical, match scripts/expected/nft_market.txt,
+#                                         byte-identical, match scripts/expected/*.txt,
 #                                         and declare a memory maximum <= 64 pages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_WASM32V1_NONE_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-EXPECTED=scripts/expected/nft_market.txt
 CHECK=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -19,29 +18,47 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-build() {
-  nice cargo build -q --release --locked --offline --target wasm32v1-none -p bbc-nft-market --target-dir "$1"
-  echo "$1/wasm32v1-none/release/bbc_nft_market.wasm"
+build_pkg() {
+  local pkg="$1"
+  local wasm="$2"
+  local dir="$3"
+  nice cargo build -q --release --locked --offline --target wasm32v1-none -p "$pkg" --target-dir "$dir"
+  echo "$dir/wasm32v1-none/release/$wasm"
+}
+
+verify_one() {
+  local wasm_path="$1"
+  local expected="$2"
+  local out sha ch want_sha want_ch
+  out=$(python3 scripts/check_wasm.py "$wasm_path") || { echo "$out"; echo "FAIL: memory check $wasm_path" >&2; exit 1; }
+  echo "$out"
+  sha=$(echo "$out" | awk '/^sha256/ {print $2}')
+  ch=$(echo "$out" | awk '/^code_hash/ {print $2}')
+  want_sha=$(awk '/^sha256/ {print $2}' "$expected")
+  want_ch=$(awk '/^code_hash/ {print $2}' "$expected")
+  [ "$sha" = "$want_sha" ] || { echo "FAIL: sha256 $sha != expected $want_sha ($expected)" >&2; exit 1; }
+  [ "$ch" = "$want_ch" ] || { echo "FAIL: code hash $ch != expected $want_ch ($expected)" >&2; exit 1; }
+  echo "OK: reproducible, matches $expected"
 }
 
 if [ "$CHECK" = 0 ]; then
-  W=$(build "${CARGO_TARGET_DIR:-target}")
-  python3 scripts/check_wasm.py "$W"
-  exit $?
+  W_MARKET=$(build_pkg bbc-nft-market bbc_nft_market.wasm "${CARGO_TARGET_DIR:-target}")
+  python3 scripts/check_wasm.py "$W_MARKET"
+  W_MINT=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "${CARGO_TARGET_DIR:-target}")
+  python3 scripts/check_wasm.py "$W_MINT"
+  exit 0
 fi
 
 T1=$(mktemp -d "${TMPDIR:-/tmp}/bbc-nft-check1.XXXXXX")
 T2=$(mktemp -d "${TMPDIR:-/tmp}/bbc-nft-check2.XXXXXX")
 trap 'rm -rf "$T1" "$T2"' EXIT
-W1=$(build "$T1")
-W2=$(build "$T2")
-cmp "$W1" "$W2" || { echo "FAIL: two clean builds differ" >&2; exit 1; }
-OUT=$(python3 scripts/check_wasm.py "$W1") || { echo "$OUT"; echo "FAIL: memory check" >&2; exit 1; }
-echo "$OUT"
-SHA=$(echo "$OUT" | awk '/^sha256/ {print $2}')
-CH=$(echo "$OUT" | awk '/^code_hash/ {print $2}')
-WANT_SHA=$(awk '/^sha256/ {print $2}' "$EXPECTED")
-WANT_CH=$(awk '/^code_hash/ {print $2}' "$EXPECTED")
-[ "$SHA" = "$WANT_SHA" ] || { echo "FAIL: sha256 $SHA != expected $WANT_SHA" >&2; exit 1; }
-[ "$CH" = "$WANT_CH" ] || { echo "FAIL: code hash $CH != expected $WANT_CH" >&2; exit 1; }
-echo "OK: reproducible, matches $EXPECTED"
+
+M1=$(build_pkg bbc-nft-market bbc_nft_market.wasm "$T1")
+M2=$(build_pkg bbc-nft-market bbc_nft_market.wasm "$T2")
+cmp "$M1" "$M2" || { echo "FAIL: two clean market builds differ" >&2; exit 1; }
+verify_one "$M1" scripts/expected/nft_market.txt
+
+N1=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "$T1")
+N2=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "$T2")
+cmp "$N1" "$N2" || { echo "FAIL: two clean mint builds differ" >&2; exit 1; }
+verify_one "$N1" scripts/expected/nft_mint.txt

@@ -3,6 +3,7 @@
 mod api;
 mod codec;
 mod db;
+mod ipfs;
 mod rpc;
 
 use crate::api::{AppState, build_router};
@@ -11,6 +12,11 @@ use std::env;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tracing::info;
+
+fn looks_like_bech32m_contract(addr: &str) -> bool {
+    let a = addr.trim();
+    (a.starts_with("bbc1") || a.starts_with("tbbc1") || a.starts_with("rbbc1")) && a.len() >= 14
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,6 +33,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db_path =
         env::var("BBC_NFT_DB").unwrap_or_else(|_| "bbc-nft-marketplace.sqlite".to_string());
     let mut market_contract = env::var("BBC_MARKET_CONTRACT").unwrap_or_default();
+    let mut mint_contract = env::var("BBC_MINT_CONTRACT").unwrap_or_default();
+    let mut ipfs_gateway =
+        env::var("BBC_IPFS_GATEWAY").unwrap_or_else(|_| "https://ipfs.io/ipfs".to_string());
     let mut demo = env::var("BBC_NFT_DEMO")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
@@ -59,22 +68,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     market_contract = v.clone();
                 }
             }
+            "--mint-contract" => {
+                i = i.saturating_add(1);
+                if let Some(v) = args.get(i) {
+                    mint_contract = v.clone();
+                }
+            }
+            "--ipfs-gateway" => {
+                i = i.saturating_add(1);
+                if let Some(v) = args.get(i) {
+                    ipfs_gateway = v.clone();
+                }
+            }
             _ => {}
         }
         i = i.saturating_add(1);
     }
 
+    if !demo {
+        if !market_contract.is_empty() && !looks_like_bech32m_contract(&market_contract) {
+            tracing::warn!(
+                "--contract / BBC_MARKET_CONTRACT should be a bech32m address (bbc1q... / tbbc1... / rbbc1...), not hex"
+            );
+        }
+        if !mint_contract.is_empty() && !looks_like_bech32m_contract(&mint_contract) {
+            tracing::warn!(
+                "--mint-contract / BBC_MINT_CONTRACT should be a bech32m address (bbc1q... / tbbc1... / rbbc1...), not hex"
+            );
+        }
+    }
+
     let db = Db::open(&db_path)?;
     if demo {
         db.seed_demo_data()?;
+        if mint_contract.is_empty() {
+            mint_contract = "rbbc1qimperialtesseraemintdemo000000000000".to_string();
+        }
+        if market_contract.is_empty() {
+            market_contract = "rbbc1qblazarbazaarmarketdemo0000000000000".to_string();
+        }
     }
     let shared_db = Arc::new(Mutex::new(db));
 
     if !demo {
         let sync_db = Arc::clone(&shared_db);
         let sync_contract = market_contract.clone();
+        let sync_mint = mint_contract.clone();
         tokio::spawn(async move {
-            rpc::run_sync_loop(rpc_url, sync_db, sync_contract).await;
+            rpc::run_sync_loop(rpc_url, sync_db, sync_contract, sync_mint).await;
+        });
+        let meta_db = Arc::clone(&shared_db);
+        let gw = ipfs_gateway.clone();
+        tokio::spawn(async move {
+            api::run_metadata_loop(meta_db, gw).await;
         });
     }
 
@@ -86,6 +132,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mainnet".to_string()
         },
         market_contract,
+        mint_contract,
+        ipfs_gateway,
     };
 
     let app = build_router(state);

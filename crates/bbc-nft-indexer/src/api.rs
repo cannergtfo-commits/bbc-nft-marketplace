@@ -1,11 +1,13 @@
 //! Axum HTTP router: REST API, transaction payload encoders for humans/agents, and embedded web UI.
 
 use crate::codec::{
-    derive_collection_id, encode_create_auction, encode_create_listing,
+    IMPERIAL_BASE_URI, IMPERIAL_MAX_SUPPLY, IMPERIAL_NAME, IMPERIAL_PROVENANCE, MINT_PRICE_BASE,
+    ONE_BBC, derive_collection_id, encode_create_auction, encode_create_listing,
     encode_m2_create_collection, encode_m2_mint_to, encode_m2_transfer, encode_make_offer,
-    encode_u64_id, parse_hex32, parse_u128, sha3_256_hex,
+    encode_mint_init, encode_u64_id, parse_hex32, parse_u128, sha3_256_hex,
 };
 use crate::db::{HealthDto, SharedDb, clamp_list_limit};
+use crate::ipfs::{cid_path_ok, fetch_bytes, ipfs_to_http, parse_metadata_json};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -28,6 +30,8 @@ pub struct AppState {
     pub db: SharedDb,
     pub mode: String,
     pub market_contract: String,
+    pub mint_contract: String,
+    pub ipfs_gateway: String,
 }
 
 #[derive(Deserialize)]
@@ -63,13 +67,17 @@ pub fn build_router(state: AppState) -> Router {
     );
     Router::new()
         .route("/", get(serve_index))
+        .route("/mint", get(serve_index))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/collections", get(list_collections))
         .route("/api/v1/collections/{id}", get(get_collection))
+        .route("/api/v1/items", get(list_items))
         .route("/api/v1/items/{coll}/{id}", get(get_item))
+        .route("/api/v1/mint/status", get(mint_status))
+        .route("/api/v1/ipfs/{*path}", get(ipfs_proxy))
         .route("/api/v1/listings", get(list_listings))
         .route("/api/v1/auctions", get(list_auctions))
         .route("/api/v1/offers", get(list_offers))
@@ -90,6 +98,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tx/encode/make-offer", post(tx_make_offer))
         .route("/api/v1/tx/encode/cancel-offer", post(tx_cancel_offer))
         .route("/api/v1/tx/encode/withdraw", post(tx_withdraw))
+        .route("/api/v1/tx/encode/mint", post(tx_mint))
+        .route("/api/v1/tx/encode/mint-init", post(tx_mint_init))
         .with_state(state)
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
@@ -176,6 +186,115 @@ async fn get_collection(State(st): State<AppState>, Path(id): Path<String>) -> R
         Ok(Some(c)) => Json(c).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "collection not found"),
         Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn list_items(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Response {
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.list_recent_items(clamp_list_limit(q.limit)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn mint_status(State(st): State<AppState>) -> Response {
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.mint_status(&st.mint_contract) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn ipfs_proxy(State(st): State<AppState>, Path(path): Path<String>) -> Response {
+    if !cid_path_ok(&path) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid ipfs path");
+    }
+    let uri = format!("ipfs://{path}");
+    {
+        let Ok(db) = st.db.lock() else {
+            return lock_err_resp();
+        };
+        if let Ok(Some((body, ctype))) = db.cache_get(&uri) {
+            return (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&ctype)
+                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+                )],
+                body,
+            )
+                .into_response();
+        }
+    }
+    let url = match ipfs_to_http(&st.ipfs_gateway, &uri) {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    match fetch_bytes(&url, 2 * 1024 * 1024).await {
+        Ok(body) => {
+            let ctype = if path.ends_with(".json") {
+                "application/json"
+            } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+                "image/jpeg"
+            } else if path.ends_with(".png") {
+                "image/png"
+            } else {
+                "application/octet-stream"
+            };
+            if let Ok(db) = st.db.lock() {
+                let _ = db.cache_put(&uri, &body, ctype);
+            }
+            (
+                [(header::CONTENT_TYPE, HeaderValue::from_static(ctype))],
+                body,
+            )
+                .into_response()
+        }
+        Err(_) => err_resp(StatusCode::BAD_GATEWAY, "ipfs gateway unavailable"),
+    }
+}
+
+pub async fn run_metadata_loop(db: SharedDb, gateway: String) {
+    loop {
+        let pending = {
+            match db.lock() {
+                Ok(g) => g.pending_metadata_uris(8).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        };
+        for (coll, id, uri) in pending {
+            let cached = db
+                .lock()
+                .ok()
+                .and_then(|g| g.cache_get(&uri).ok().flatten());
+            let body = if let Some((b, _)) = cached {
+                b
+            } else if let Ok(url) = ipfs_to_http(&gateway, &uri) {
+                match fetch_bytes(&url, crate::ipfs::MAX_METADATA_BYTES).await {
+                    Ok(b) => {
+                        if let Ok(g) = db.lock() {
+                            let _ = g.cache_put(&uri, &b, "application/json");
+                        }
+                        b
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            if let Ok(meta) = parse_metadata_json(&body) {
+                let traits = meta.traits.to_string();
+                if let Ok(g) = db.lock() {
+                    let _ =
+                        g.apply_resolved_metadata(&coll, id, &meta.name, &traits, &meta.image_uri);
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
     }
 }
 
@@ -290,6 +409,12 @@ struct EncodedTx {
     value_base: String,
     args_hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calldata: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     derived_collection_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata_sha3_hex: Option<String>,
@@ -350,6 +475,9 @@ async fn tx_create_collection(Json(req): Json<CreateCollectionReq>) -> Response 
         entry: None,
         value_base: "0".to_string(),
         args_hex: hex::encode(args),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: derived,
         metadata_sha3_hex: Some(meta_hex),
         note: "Sign with ML-DSA-65 via Blazar Wallet or bbc-sdk; simulate with bbc_simulate before broadcasting.".to_string(),
@@ -410,6 +538,9 @@ async fn tx_mint_to(Json(req): Json<MintToReq>) -> Response {
         entry: None,
         value_base: "0".to_string(),
         args_hex: hex::encode(args),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: Some(meta_hex),
         note: "Creator-only Module-2 MINT_TO. Unique collections require amount = 1.".to_string(),
@@ -459,6 +590,9 @@ async fn tx_transfer_nft(Json(req): Json<TransferNftReq>) -> Response {
         entry: None,
         value_base: "0".to_string(),
         args_hex: hex::encode(args),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Always call create_listing / create_auction / prepare_accept_offer BEFORE transferring an NFT to the market contract.".to_string(),
@@ -491,6 +625,9 @@ async fn tx_create_listing(
         entry: Some("create_listing"),
         value_base: "0".to_string(),
         args_hex: hex::encode(encode_create_listing(&coll, req.item_id, price)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Step 1 of 2: registers listing intent. Step 2: send Module-2 TRANSFER(coll, item_id, market_contract, 1).".to_string(),
@@ -519,6 +656,9 @@ async fn tx_buy_listing(State(st): State<AppState>, Json(req): Json<BuyListingRe
         entry: Some("buy_listing"),
         value_base: price.to_string(),
         args_hex: hex::encode(encode_u64_id(req.listing_id)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Attach exact listing price in BBC base units; seller & creator royalties credit pull balances.".to_string(),
@@ -540,6 +680,9 @@ async fn tx_cancel_listing(State(st): State<AppState>, Json(req): Json<IdReq>) -
         entry: Some("cancel_listing"),
         value_base: "0".to_string(),
         args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Seller-only cancellation; returns escrowed NFT if deposited.".to_string(),
@@ -596,6 +739,9 @@ async fn tx_create_auction(
             req.start_height,
             req.end_height,
         )),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Step 1 of 2: registers auction intent (start_height=0 starts immediately). Step 2: Module-2 TRANSFER to contract.".to_string(),
@@ -624,6 +770,9 @@ async fn tx_place_bid(State(st): State<AppState>, Json(req): Json<PlaceBidReq>) 
         entry: Some("place_bid"),
         value_base: bid.to_string(),
         args_hex: hex::encode(encode_u64_id(req.auction_id)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Bids in the final 10 blocks extend end_height by 10 blocks (up to +120 blocks). Previous bidder withdraws via withdraw().".to_string(),
@@ -640,6 +789,9 @@ async fn tx_settle_auction(State(st): State<AppState>, Json(req): Json<IdReq>) -
         entry: Some("settle_auction"),
         value_base: "0".to_string(),
         args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Permissionless once block_height >= end_height.".to_string(),
@@ -673,6 +825,9 @@ async fn tx_make_offer(State(st): State<AppState>, Json(req): Json<MakeOfferReq>
         entry: Some("make_offer"),
         value_base: amount.to_string(),
         args_hex: hex::encode(encode_make_offer(&coll, req.item_id, req.expires_at)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Escrows BBC in contract until accepted or cancelled.".to_string(),
@@ -689,6 +844,9 @@ async fn tx_cancel_offer(State(st): State<AppState>, Json(req): Json<IdReq>) -> 
         entry: Some("cancel_offer"),
         value_base: "0".to_string(),
         args_hex: hex::encode(encode_u64_id(req.id)),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Credits buyer's pending withdrawal balance; call withdraw() to claim BBC."
@@ -706,9 +864,113 @@ async fn tx_withdraw(State(st): State<AppState>) -> Response {
         entry: Some("withdraw"),
         value_base: "0".to_string(),
         args_hex: String::new(),
+        to: None,
+        value: None,
+        calldata: None,
         derived_collection_id: None,
         metadata_sha3_hex: None,
         note: "Withdraws caller's entire pull-over-push BBC balance (sale proceeds, royalties, outbid/offer refunds).".to_string(),
+    })
+        .into_response()
+}
+
+async fn tx_mint(State(st): State<AppState>) -> Response {
+    if st.mint_contract.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "mint contract is not configured; pass --mint-contract",
+        );
+    }
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(st.mint_contract.clone()),
+        entry: Some("mint"),
+        value_base: MINT_PRICE_BASE.to_string(),
+        args_hex: String::new(),
+        to: Some(st.mint_contract),
+        value: Some(MINT_PRICE_BASE.to_string()),
+        calldata: Some(String::new()),
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Pay exactly 1 BBC (1000000000000000000 base units) to mint 1 randomized Imperial Tesserae NFT. Sign with Blazar Wallet or bbc-sdk; simulate with bbc_simulate before broadcasting.".to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MintInitReq {
+    treasury_hex: String,
+    shuffle_seed_hex: Option<String>,
+    salt_hex: Option<String>,
+    provenance_hex: Option<String>,
+    name: Option<String>,
+    base_uri: Option<String>,
+    royalty_bps: Option<u16>,
+    max_supply: Option<u64>,
+}
+
+async fn tx_mint_init(State(st): State<AppState>, Json(req): Json<MintInitReq>) -> Response {
+    let Ok(treasury) = parse_hex32(&req.treasury_hex) else {
+        return err_resp(StatusCode::BAD_REQUEST, "treasury_hex must be 32-byte hex");
+    };
+    let seed = match req.shuffle_seed_hex.as_deref() {
+        Some(s) => match parse_hex32(s) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        None => [0x5E; 32],
+    };
+    let salt = match req.salt_hex.as_deref() {
+        Some(s) => match parse_hex32(s) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        None => [0x51; 32],
+    };
+    let provenance = match req.provenance_hex.as_deref() {
+        Some(s) => match parse_hex32(s) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        None => match parse_hex32(IMPERIAL_PROVENANCE) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+    };
+    let name = req.name.unwrap_or_else(|| IMPERIAL_NAME.to_string());
+    let base_uri = req
+        .base_uri
+        .unwrap_or_else(|| IMPERIAL_BASE_URI.to_string());
+    let args = match encode_mint_init(&crate::codec::MintInitArgs {
+        treasury: &treasury,
+        shuffle_seed: &seed,
+        provenance: &provenance,
+        mint_price: ONE_BBC,
+        max_supply: req.max_supply.unwrap_or(IMPERIAL_MAX_SUPPLY),
+        royalty_bps: req.royalty_bps.unwrap_or(500),
+        salt: &salt,
+        name: &name,
+        base_uri: &base_uri,
+    }) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(st.mint_contract.clone()),
+        entry: Some("init"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(&args),
+        to: Some(st.mint_contract),
+        value: Some("0".to_string()),
+        calldata: Some(hex::encode(args)),
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "One-time init: creates the native Module-2 collection. Deploy bbc_nft_mint.wasm first. This encoder never broadcasts.".to_string(),
     })
     .into_response()
 }
@@ -731,6 +993,8 @@ mod tests {
             db: Arc::new(Mutex::new(db)),
             mode: "demo".to_string(),
             market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -760,7 +1024,28 @@ mod tests {
         assert!(colls.is_ok());
         if let Ok(r) = colls {
             let body: serde_json::Value = r.json().await.unwrap_or_default();
-            assert_eq!(body.as_array().map(Vec::len), Some(4));
+            assert_eq!(body.as_array().map(Vec::len), Some(5));
+        }
+
+        let mint = client
+            .get(format!("{base}/api/v1/mint/status"))
+            .send()
+            .await;
+        assert!(mint.is_ok());
+        if let Ok(r) = mint {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(body.get("max_supply").and_then(|v| v.as_u64()), Some(333));
+            assert_eq!(
+                body.get("price_base").and_then(|v| v.as_str()),
+                Some("1000000000000000000")
+            );
+        }
+
+        let mint_page = client.get(format!("{base}/mint")).send().await;
+        assert!(mint_page.is_ok());
+        if let Ok(r) = mint_page {
+            assert_eq!(r.status(), 200);
         }
 
         let auctions = client.get(format!("{base}/api/v1/auctions")).send().await;
@@ -790,6 +1075,22 @@ mod tests {
             assert_eq!(
                 body.get("args_hex").and_then(|v| v.as_str()).map(str::len),
                 Some(112)
+            );
+        }
+
+        let enc_mint = client
+            .post(format!("{base}/api/v1/tx/encode/mint"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await;
+        assert!(enc_mint.is_ok());
+        if let Ok(r) = enc_mint {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(body.get("entry").and_then(|v| v.as_str()), Some("mint"));
+            assert_eq!(
+                body.get("value_base").and_then(|v| v.as_str()),
+                Some("1000000000000000000")
             );
         }
 
@@ -829,6 +1130,8 @@ mod tests {
             db: Arc::new(Mutex::new(db)),
             mode: "demo".to_string(),
             market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {

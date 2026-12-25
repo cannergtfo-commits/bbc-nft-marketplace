@@ -9,6 +9,8 @@ const state = {
   activity: [],
   walletAddress: localStorage.getItem("bbc_wallet_addr") || "",
   searchQuery: "",
+  mintStatus: null,
+  items: [],
 };
 
 function esc(s) {
@@ -42,6 +44,33 @@ function bbcToBase(bbcStr) {
   const fracStr = (parts[1] || "").padEnd(18, "0").slice(0, 18);
   const frac = BigInt(fracStr || "0");
   return (whole * 1000000000000000000n + frac).toString();
+}
+
+function itemArtSrc(item) {
+  const url = item && item.image_url ? String(item.image_url) : "";
+  if (url.startsWith("/api/v1/ipfs/") || url.startsWith("data:")) return url;
+  return makeArtDataUri(item && (item.art_seed || item.coll_id), (item && (item.item_name || item.name)) || "BBC");
+}
+
+function artImgTag(item, alt) {
+  const fallback = makeArtDataUri(item && (item.art_seed || item.coll_id), alt || "BBC");
+  const src = itemArtSrc(item);
+  return (
+    '<img src="' + esc(src) + '" alt="' + esc(alt || "BBC") +
+    '" data-fallback="' + esc(fallback) + '" />'
+  );
+}
+
+function bindArtFallbacks(root) {
+  root.querySelectorAll("img[data-fallback]").forEach((img) => {
+    img.addEventListener("error", () => {
+      if (img.dataset.fallback) {
+        const next = img.dataset.fallback;
+        img.dataset.fallback = "";
+        img.src = next;
+      }
+    });
+  });
 }
 
 function makeArtDataUri(seed, label) {
@@ -180,22 +209,30 @@ function setActiveNav(key) {
 }
 
 function renderNftCard(item) {
-  const art = makeArtDataUri(item.art_seed, item.item_name || item.name);
   const isPending = item.status === "pending";
-  const badge = isPending
+  const unlisted = item.price_bbc === "Unlisted" || item.price_bbc === "Owned";
+  const badge = item.status === "minted" || item.price_bbc === "Minted"
+    ? '<span class="badge-overlay">Minted</span>'
+    : isPending
     ? '<span class="badge-overlay">Pending deposit</span>'
     : item.blocks_remaining !== undefined
     ? '<span class="badge-overlay auction">Ends in ' + esc(blocksToEta(item.blocks_remaining)) + "</span>"
+    : unlisted
+    ? '<span class="badge-overlay">Unlisted</span>'
     : '<span class="badge-overlay">Buy Now</span>';
   const priceLabel = item.blocks_remaining !== undefined
     ? (Number(item.highest_bid_base || 0) > 0
         ? "Bid " + esc(item.highest_bid_bbc) + " BBC"
         : "Reserve " + esc(item.reserve_bbc) + " BBC")
+    : unlisted || item.price_bbc === "Minted"
+    ? esc(item.price_bbc)
     : esc(item.price_bbc) + " BBC";
-  const actionTag = isPending ? "Awaiting NFT deposit" : item.blocks_remaining !== undefined ? "Place Bid" : "Buy Now";
+  const actionTag = item.status === "minted" || item.price_bbc === "Minted"
+    ? "View"
+    : isPending ? "Awaiting NFT deposit" : item.blocks_remaining !== undefined ? "Place Bid" : unlisted ? "View" : "Buy Now";
   return (
     '<div class="nft-card" data-href="#item/' + esc(item.coll_id) + "/" + esc(item.item_id) + '">' +
-    '<div class="nft-art">' + badge + '<img src="' + art + '" alt="' + esc(item.item_name || item.name) + '" /></div>' +
+    '<div class="nft-art">' + badge + artImgTag(item, item.item_name || item.name) + "</div>" +
     '<div class="nft-body">' +
     '<div class="nft-coll">' + esc(item.coll_name) + "</div>" +
     '<div class="nft-title">' + esc(item.item_name || item.name) + "</div>" +
@@ -205,6 +242,7 @@ function renderNftCard(item) {
 }
 
 function bindCardClicks(root) {
+  bindArtFallbacks(root);
   root.querySelectorAll("[data-href]").forEach((el) => {
     el.onclick = () => {
       location.hash = el.dataset.href;
@@ -233,7 +271,8 @@ async function renderExplore() {
     "<h1>Discover, collect, and auction native Blazar Bot Chain NFTs</h1>" +
     "<p>Built directly on BBC Layer-1 Module-2 NFTs with a non-custodial WASM contract for timed English auctions, escrowed buy offers, and on-chain enforced creator royalties at 0% protocol fee.</p>" +
     '<div class="hero-actions">' +
-    '<a href="#auctions" class="btn-primary">Live Auctions</a>' +
+    '<a href="#mint" class="btn-primary">Mint Imperial Tesserae</a>' +
+    '<a href="#auctions" class="btn-secondary">Live Auctions</a>' +
     '<a href="#create" class="btn-secondary">Create Collection / Mint</a>' +
     '<a href="#agents" class="btn-secondary">Agent &amp; Bot API</a>' +
     "</div>" +
@@ -245,6 +284,24 @@ async function renderExplore() {
     '<div class="stat-box"><div class="label">Protocol Fee</div><div class="val">0%</div></div>' +
     "</div>" +
     "</section>" +
+
+    '<div class="section-head"><h2>Recently Minted Imperial Tesserae</h2><a href="#mint">Open mint →</a></div>' +
+    '<div class="card-grid">' +
+    ((state.mintStatus && state.mintStatus.recent_mints && state.mintStatus.recent_mints.length)
+      ? state.mintStatus.recent_mints.slice(0, 4).map((m) =>
+          renderNftCard({
+            coll_id: m.coll_id,
+            coll_name: state.mintStatus.collection_name || "Imperial Tesserae",
+            item_id: m.token_id,
+            item_name: m.name,
+            image_url: m.image_url,
+            art_seed: "tesserae-" + m.token_id,
+            price_bbc: "Minted",
+            status: "minted",
+          })
+        ).join("")
+      : '<div class="loading-box">No Imperial Tesserae mints indexed yet.</div>') +
+    "</div>" +
 
     '<div class="section-head"><h2>Ending Soon Auctions</h2><a href="#auctions">View all auctions →</a></div>' +
     '<div class="card-grid">' +
@@ -336,6 +393,7 @@ async function renderCollection(collId) {
             : it.listing
             ? { ...it.listing, art_seed: it.art_seed, item_name: it.name, coll_name: c.name }
             : { coll_id: it.coll_id, coll_name: c.name, item_id: it.item_id, item_name: it.name, art_seed: it.art_seed, price_bbc: "Unlisted" };
+          cardObj.image_url = it.image_url;
           return renderNftCard(cardObj);
         }).join("")
       : '<div class="loading-box">No items match the current filters.</div>';
@@ -392,6 +450,7 @@ async function renderCollection(collId) {
     el.addEventListener("input", drawItems);
     el.addEventListener("change", drawItems);
   });
+  bindArtFallbacks(app);
   drawItems();
 }
 
@@ -406,7 +465,7 @@ async function renderItem(collId, itemId) {
   const recConf = state.health?.recommended_confirmations || 120;
   const confOk = it.confirmations >= recConf;
 
-  const art = makeArtDataUri(it.art_seed, it.name);
+  const art = itemArtSrc(it);
   let actionHtml = "";
   if (it.listing) {
     actionHtml =
@@ -441,7 +500,7 @@ async function renderItem(collId, itemId) {
   app.innerHTML =
     '<div class="item-layout">' +
     "<div>" +
-    '<div class="panel" style="padding:0;overflow:hidden"><img src="' + art + '" alt="' + esc(it.name) + '" style="width:100%;display:block" /></div>' +
+    '<div class="panel" style="padding:0;overflow:hidden">' + artImgTag(it, it.name) + "</div>" +
     '<div class="panel"><h3>Properties</h3><div class="traits-grid">' +
     ((it.traits || []).length
       ? it.traits.map((t) => '<div class="trait-box"><div class="t-type">' + esc(t.trait_type) + '</div><div class="t-val">' + esc(t.value) + "</div></div>").join("")
@@ -483,6 +542,7 @@ async function renderItem(collId, itemId) {
       : '<div style="color:var(--text-muted)">No recorded events yet.</div>') +
     "</div>" +
     "</div></div>";
+  bindArtFallbacks(app);
 
   const buyBtn = document.getElementById("btn-buy-now");
   if (buyBtn && it.listing) {
@@ -596,6 +656,117 @@ async function renderActivity() {
   bindCardClicks(app);
 }
 
+async function renderMint() {
+  setActiveNav("mint");
+  const app = document.getElementById("app");
+  app.innerHTML = '<div class="loading-box">Loading Imperial Tesserae mint...</div>';
+  const status = await apiGet("/api/v1/mint/status");
+  state.mintStatus = status;
+  const minted = Number(status.minted || 0);
+  const max = Number(status.max_supply || 333);
+  const pct = max > 0 ? Math.min(100, Math.round((minted / max) * 100)) : 0;
+  const recent = status.recent_mints || [];
+  app.innerHTML =
+    '<section class="hero mint-hero">' +
+    "<div>" +
+    '<p class="mint-kicker">Imperial Tesserae</p>' +
+    "<h1>Byzantine Gold-Leaf Mosaics</h1>" +
+    "<p>Mint one native Module-2 NFT for exactly 1 BBC. Order is randomized on-chain with sparse Fisher-Yates so the 12 Mythic 1-of-1 Roman Gods can appear at any point in the 333-piece run. Minted NFTs land in Blazar Wallet and appear here immediately.</p>" +
+    '<div class="hero-actions">' +
+    '<button class="btn-primary" id="btn-mint-now">Mint 1 NFT for 1 BBC</button>' +
+    (status.collection_id
+      ? '<a class="btn-secondary" href="#collection/' + esc(status.collection_id) + '">View collection</a>'
+      : "") +
+    "</div>" +
+    "</div>" +
+    '<div class="stats-grid">' +
+    '<div class="stat-box"><div class="label">Minted</div><div class="val">' + esc(minted) + " / " + esc(max) + "</div></div>" +
+    '<div class="stat-box"><div class="label">Price</div><div class="val">' + esc(status.price_bbc || "1") + " BBC</div></div>" +
+    '<div class="stat-box"><div class="label">Limit</div><div class="val">1 NFT / mint</div></div>' +
+    '<div class="stat-box"><div class="label">Sale</div><div class="val">' + (status.sale_active ? "Live" : "Paused") + "</div></div>" +
+    "</div>" +
+    "</section>" +
+    '<div class="panel"><h3>Supply</h3>' +
+    '<div class="mint-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + esc(max) + '" aria-valuenow="' + esc(minted) + '">' +
+    '<div class="mint-progress-bar" style="width:' + pct + '%"></div></div>' +
+    '<p class="mint-progress-label">' + esc(minted) + " minted · " + esc(status.remaining) + " remaining · randomized order · 12 Mythic Roman Gods (ids 322–333)</p>" +
+    '<div class="kv-row"><span>Mint contract</span><span class="mono">' + esc(status.mint_contract || "not configured") + "</span></div>" +
+    '<div class="kv-row"><span>Collection ID</span><span class="mono">' + esc(status.collection_id || "pending init") + "</span></div>" +
+    '<div class="kv-row"><span>Base URI</span><span class="mono">' + esc(status.base_uri || "") + "</span></div>" +
+    '<div class="kv-row"><span>Provenance</span><span class="mono">' + esc(status.provenance || "") + "</span></div>" +
+    '<div class="kv-row"><span>Mint code hash</span><span class="mono">' + esc(status.mint_code_hash || "") + "</span></div>" +
+    "</div>" +
+    '<div class="panel" id="mint-status-panel"><h3>Mint status</h3>' +
+    '<p style="color:var(--text-muted);margin-top:0">1. Connect your BBC address. 2. Encode the unsigned mint payload. 3. Sign with Blazar Wallet or bbc-sdk. 4. After confirmation the NFT appears in your wallet holdings and on this marketplace.</p>' +
+    '<ol class="mint-steps" id="mint-steps"><li>Ready to encode a 1 BBC mint.</li></ol>' +
+    '<div id="mint-reveal"></div>' +
+    "</div>" +
+    '<div class="section-head"><h2>Recent mints</h2></div>' +
+    '<div class="card-grid">' +
+    (recent.length
+      ? recent.map((m) =>
+          renderNftCard({
+            coll_id: m.coll_id,
+            coll_name: status.collection_name || "Imperial Tesserae",
+            item_id: m.token_id,
+            item_name: m.name,
+            image_url: m.image_url,
+            art_seed: "tesserae-" + m.token_id,
+            price_bbc: "Minted",
+            status: "minted",
+          })
+        ).join("")
+      : '<div class="loading-box">No mints indexed yet.</div>') +
+    "</div>";
+  bindCardClicks(app);
+
+  document.getElementById("btn-mint-now").onclick = async () => {
+    const steps = document.getElementById("mint-steps");
+    try {
+      if (!status.sale_active) throw new Error("Sale is paused");
+      if (Number(status.remaining) <= 0) throw new Error("Collection is sold out");
+      steps.innerHTML = "<li>Encoding unsigned mint transaction...</li>";
+      const enc = await apiPost("/api/v1/tx/encode/mint", {});
+      steps.innerHTML =
+        "<li>Unsigned payload ready. Sign with Blazar Wallet or bbc-sdk. Value must be exactly 1 BBC.</li>" +
+        "<li>After the mint confirms, refresh this page to reveal the NFT.</li>";
+      showTxPayloadModal("Mint 1 Imperial Tesserae NFT for 1 BBC", enc);
+      const reveal = document.getElementById("mint-reveal");
+      reveal.innerHTML =
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">' +
+        '<button class="btn-secondary" id="btn-mint-refresh">Refresh mint status</button>' +
+        (state.walletAddress
+          ? '<a class="btn-secondary" href="#account/' + esc(state.walletAddress) + '">View wallet holdings</a>'
+          : "") +
+        "</div>";
+      document.getElementById("btn-mint-refresh").onclick = async () => {
+        const next = await apiGet("/api/v1/mint/status");
+        state.mintStatus = next;
+        const mine = (next.recent_mints || []).find((m) => m.owner === state.walletAddress) || (next.recent_mints || [])[0];
+        if (mine) {
+          reveal.innerHTML =
+            '<div class="panel mint-reveal-card">' +
+            artImgTag(mine, mine.name) +
+            "<div><h3>" + esc(mine.name) + "</h3>" +
+            "<p>Token #" + esc(mine.token_id) + " · Owner <span class=\"mono\">" + esc(shortHex(mine.owner)) + "</span></p>" +
+            '<div class="traits-grid">' +
+            ((mine.traits || []).slice(0, 6).map((t) => '<div class="trait-box"><div class="t-type">' + esc(t.trait_type) + '</div><div class="t-val">' + esc(t.value) + "</div></div>").join("")) +
+            "</div>" +
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">' +
+            '<a class="btn-primary" href="#item/' + esc(mine.coll_id) + "/" + esc(mine.token_id) + '">View on marketplace</a>' +
+            '<a class="btn-secondary" href="#item/' + esc(mine.coll_id) + "/" + esc(mine.token_id) + '">List for sale</a>' +
+            "</div></div></div>";
+          bindArtFallbacks(reveal);
+        } else {
+          reveal.innerHTML = '<p style="color:var(--text-muted)">No confirmed mint indexed yet. Wait for the indexer, then refresh.</p>';
+        }
+      };
+    } catch (err) {
+      steps.innerHTML = "<li>" + esc(err.message) + "</li>";
+    }
+  };
+}
+
 async function renderCreate() {
   setActiveNav("create");
   const app = document.getElementById("app");
@@ -676,6 +847,7 @@ async function renderAccount(addr) {
             item_id: it.item_id,
             item_name: it.name,
             art_seed: it.art_seed,
+            image_url: it.image_url,
             price_bbc: it.listing ? it.listing.price_bbc : "Owned",
           })
         ).join("")
@@ -746,6 +918,8 @@ async function route() {
       await renderCreate();
     } else if (hash === "#agents") {
       await renderAgents();
+    } else if (hash === "#mint") {
+      await renderMint();
     } else {
       await renderExplore();
     }
@@ -775,18 +949,23 @@ async function boot() {
   });
   updateWalletButton();
 
-  const [health, stats, collections, listings, auctions] = await Promise.all([
+  const [health, stats, collections, listings, auctions, mintStatus] = await Promise.all([
     apiGet("/api/v1/health"),
     apiGet("/api/v1/stats"),
     apiGet("/api/v1/collections"),
     apiGet("/api/v1/listings"),
     apiGet("/api/v1/auctions"),
+    apiGet("/api/v1/mint/status"),
   ]);
   state.health = health;
   state.stats = stats;
   state.collections = collections;
   state.listings = listings;
   state.auctions = auctions;
+  state.mintStatus = mintStatus;
+  if ((!location.hash || location.hash === "#explore") && location.pathname === "/mint") {
+    location.hash = "#mint";
+  }
 
   document.getElementById("chain-badge").textContent =
     "Mode: " + health.mode + " · Height #" + health.indexed_height + " · Finality: " + health.recommended_confirmations + " blk";
