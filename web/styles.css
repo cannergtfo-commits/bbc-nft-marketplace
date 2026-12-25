@@ -246,3 +246,17 @@ tbody tr.clickable:hover { background: var(--bg-soft); cursor: pointer; }
 .modal-header h3 { margin: 0; font-size: 1.05rem; }
 .modal-body { padding: 18px; }
 .loading-box { padding: 48px; text-align: center; color: var(--text-muted); }
+
+.mint-hero { background: linear-gradient(135deg, #3b2a12, #8a6a2f 42%, #1b4f9c); color: #fff; }
+.mint-hero p, .mint-hero .mint-kicker { color: rgba(255,255,255,0.86); }
+.mint-kicker { text-transform: uppercase; letter-spacing: 0.12em; font-size: 0.78rem; font-weight: 700; margin: 0 0 8px; }
+.mint-hero .stat-box { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.18); color: #fff; }
+.mint-hero .stat-box .label { color: rgba(255,255,255,0.72); }
+.mint-progress { height: 12px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+.mint-progress-bar { height: 100%; background: linear-gradient(90deg, #c9a227, #2081e2); }
+.mint-progress-label { color: var(--text-muted); font-size: 0.88rem; }
+.mint-steps { margin: 0; padding-left: 18px; color: var(--text-muted); }
+.mint-reveal-card { display: grid; grid-template-columns: 180px 1fr; gap: 16px; align-items: start; }
+.mint-reveal-card img, .item-layout .panel img { width: 100%; display: block; }
+.mint-reveal-card img { border-radius: 12px; }
+@media (max-width: 640px) { .mint-reveal-card { grid-template-columns: 1fr; } }

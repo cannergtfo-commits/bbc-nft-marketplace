@@ -6,7 +6,8 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
 
 ## Architecture
 
-1. **`contracts/nft-market` (Rust/WASM, `wasm32v1-none`, `no_std`, zero deps)**
+1. **`contracts/nft-mint` (Rust/WASM)** — 1 BBC / 1 NFT randomized mint of native Module-2 Imperial Tesserae (333 supply). `init` creates the collection; `mint` draws a unique id with sparse Fisher-Yates and `MINT_TO`s it to the caller.
+2. **`contracts/nft-market` (Rust/WASM, `wasm32v1-none`, `no_std`, zero deps)**
    - Fixed-price listings (`create_listing`, `activate_listing`, `cancel_listing`, `buy_listing`).
    - Timed English auctions (`create_auction`, `activate_auction`, `place_bid`, `cancel_auction`, `settle_auction`) with anti-sniping (+10 blocks in final 10 blocks, capped at +120 blocks).
    - Escrowed buy offers (`make_offer`, `cancel_offer`, `prepare_accept_offer`, `finalize_accept_offer`, `cancel_offer_intent`).
@@ -14,7 +15,7 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
    - Pull-over-push BBC withdrawals (`withdraw`) so no recipient can DoS bidding or settlement.
    - **Safe Custody Design:** Uses an `OWNER_OF`-gated Pending-Intent + native Module-2 `TRANSFER` flow (2 txs for sellers) instead of Module-2 `ACCEPT_OFFER`, eliminating the cross-asset drain vector present when a contract calls `ACCEPT_OFFER` on untrusted offers.
 
-2. **`crates/bbc-nft-indexer` (Rust + Axum + SQLite + Embedded Web UI)**
+3. **`crates/bbc-nft-indexer` (Rust + Axum + SQLite + Embedded Web UI)**
    - Throttled BBC JSON-RPC indexer (`>= 125 ms` between RPC calls), reorg-safe sync that stores `(height, block_id)` and raw logs, detects PoW forks by block hash, and rebuilds projections by replaying surviving raw events, tracks `recommended_confirmations = 120`.
    - Bot/agent-friendly JSON API (`/api/v1/*`) plus unsigned transaction encoders (`/api/v1/tx/encode/*`) for Blazar Wallet, `bbc-sdk`, and autonomous agents.
    - Embedded OpenSea-style web UI (`web/`) with CSP headers and strict escaping of all chain-sourced text.
@@ -44,16 +45,20 @@ cargo run --offline --manifest-path tools/nft-gas/Cargo.toml -- \
 cargo run --offline -p bbc-nft-indexer -- --demo --bind 127.0.0.1:8787
 ```
 
+Open `http://127.0.0.1:8787/mint` for the Imperial Tesserae mint page. Demo mode seeds sample mosaics, mint progress (`5 / 333`), and `POST /api/v1/tx/encode/mint`.
+
 
 ## Running the live indexer
 
-The live indexer (anything other than `--demo`) needs the deployed marketplace contract address:
+The live indexer (anything other than `--demo`) needs the deployed marketplace contract address. To index Imperial Tesserae mints as well, also pass the mint contract:
 
 ```bash
-cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --rpc http://127.0.0.1:8645/rpc --bind 127.0.0.1:8787
+cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bbc1q... --rpc http://127.0.0.1:8645/rpc --bind 127.0.0.1:8787
 ```
 
-- `--contract` / `BBC_MARKET_CONTRACT` takes the contract's **bech32m address** (`bbc1q...` on mainnet, `tbbc1...` / `rbbc1...` on testnet / regtest), **not** a hex address. A hex value makes every `bbc_getLogs` call fail, and the sync loop just retries without indexing.
-- The indexer reads the marketplace contract's events. Module-2 collection and item metadata is not fetched yet, so collections and items first seen through market events appear with placeholder names (`Collection <short id>`, `Item #<id>`) and the owner known from the event.
+- `--contract` / `BBC_MARKET_CONTRACT` and `--mint-contract` / `BBC_MINT_CONTRACT` take each contract's **bech32m address** (`bbc1q...` on mainnet, `tbbc1...` / `rbbc1...` on testnet / regtest), **not** a hex address. A hex value makes every `bbc_getLogs` call fail, and the sync loop just retries without indexing.
+- `--ipfs-gateway` / `BBC_IPFS_GATEWAY` defaults to `https://ipfs.io/ipfs`. Metadata JSON is cached in SQLite; images are served through `/api/v1/ipfs/...` so the marketplace CSP can keep `img-src 'self'`.
+- Minted Imperial Tesserae NFTs appear in Collections, Explore, and Item views from `Minted` logs even before they are listed. Market-only items still use placeholder names until metadata is resolved.
+- Deploy the mint contract with `scripts/deploy-mint.sh --treasury <64-hex>` (encodes `init` args only; never broadcasts). Then call `init` once. Mint with `POST /api/v1/tx/encode/mint` and exact value `1000000000000000000`.
 - Listings and auctions are `pending` from `ListingCreated` / `AuctionCreated` until the NFT is deposited (`ListingActivated` / `AuctionActivated`, or a bid); both states are returned by `/api/v1/listings` and `/api/v1/auctions`.
 - Databases created by earlier pre-release builds should be deleted before upgrading; the schema adds columns that `CREATE TABLE IF NOT EXISTS` will not migrate (the `placeholder` columns are added automatically).

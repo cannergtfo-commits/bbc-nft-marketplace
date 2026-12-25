@@ -317,6 +317,178 @@ fn read_hex32_at(b: &[u8], off: usize) -> Option<String> {
     Some(hex::encode(b.get(off..end)?))
 }
 
+/// Imperial Tesserae defaults used by demo mode, encoders, and deploy docs.
+pub const IMPERIAL_NAME: &str = "Imperial Tesserae";
+pub const IMPERIAL_MAX_SUPPLY: u64 = 333;
+pub const IMPERIAL_BASE_URI: &str =
+    "ipfs://bafybeibs45fwmdgw5kef626obsw7bmcyhtnxzbnrwqa55gcm2ushwqivay/";
+pub const IMPERIAL_IMAGE_BASE: &str =
+    "ipfs://bafybeigrnbf44oq557mipq36ntzac3pb4wxok77isqigxmdkzoq2p24lk4/";
+pub const IMPERIAL_PROVENANCE: &str =
+    "cbbaaf4f4d962bc0cc087a027fe428b0d1520da36479ac759d5b78a7ad6dcf61";
+pub const MINT_PRICE_BASE: u128 = ONE_BBC;
+pub const MINT_CODE_HASH: &str = "b7ec3a90474ff1b57c28783fdce7e4be7f48ef8f4cf7e2054e3b4effbd770946";
+
+/// `init` args: `treasury[32] || seed[32] || provenance[32] || price u128 || max_supply u64
+/// || royalty_bps u16 || salt[32] || name_len u8 || name || uri_len u16 || uri`.
+pub struct MintInitArgs<'a> {
+    pub treasury: &'a [u8; 32],
+    pub shuffle_seed: &'a [u8; 32],
+    pub provenance: &'a [u8; 32],
+    pub mint_price: u128,
+    pub max_supply: u64,
+    pub royalty_bps: u16,
+    pub salt: &'a [u8; 32],
+    pub name: &'a str,
+    pub base_uri: &'a str,
+}
+
+pub fn encode_mint_init(args_in: &MintInitArgs<'_>) -> Result<Vec<u8>, String> {
+    let treasury = args_in.treasury;
+    let shuffle_seed = args_in.shuffle_seed;
+    let provenance = args_in.provenance;
+    let mint_price = args_in.mint_price;
+    let max_supply = args_in.max_supply;
+    let royalty_bps = args_in.royalty_bps;
+    let salt = args_in.salt;
+    let name = args_in.name;
+    let base_uri = args_in.base_uri;
+    let nb = name.as_bytes();
+    let ub = base_uri.as_bytes();
+    if nb.is_empty() || nb.len() > 32 {
+        return Err("collection name must be 1..=32 ASCII bytes".to_string());
+    }
+    if ub.is_empty() || ub.len() > 128 {
+        return Err("base_uri must be 1..=128 ASCII bytes".to_string());
+    }
+    if mint_price != ONE_BBC {
+        return Err("mint_price must be exactly 1 BBC".to_string());
+    }
+    if max_supply == 0 || max_supply > IMPERIAL_MAX_SUPPLY {
+        return Err("max_supply must be 1..=333".to_string());
+    }
+    let mut out = Vec::with_capacity(160usize.saturating_add(nb.len()).saturating_add(ub.len()));
+    out.extend_from_slice(treasury);
+    out.extend_from_slice(shuffle_seed);
+    out.extend_from_slice(provenance);
+    out.extend_from_slice(&mint_price.to_le_bytes());
+    out.extend_from_slice(&max_supply.to_le_bytes());
+    out.extend_from_slice(&royalty_bps.to_le_bytes());
+    out.extend_from_slice(salt);
+    out.push(u8::try_from(nb.len()).map_err(|_| "name too long".to_string())?);
+    out.extend_from_slice(nb);
+    out.extend_from_slice(
+        &u16::try_from(ub.len())
+            .map_err(|_| "uri too long".to_string())?
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(ub);
+    Ok(out)
+}
+
+pub fn token_metadata_uri(base_uri: &str, token_id: u64) -> String {
+    format!("{base_uri}{token_id}.json")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MintEvent {
+    MintConfigured {
+        treasury: String,
+        coll_id: String,
+        mint_price_base: String,
+        max_supply: u64,
+        royalty_bps: u16,
+    },
+    CollectionCreated {
+        coll_id: String,
+        name: String,
+        base_uri: String,
+    },
+    Minted {
+        coll_id: String,
+        token_id: u64,
+        minter: String,
+        price_base: String,
+        remaining: u64,
+        metadata_uri: String,
+    },
+    SalePaused,
+    SaleUnpaused,
+    Withdrawn {
+        addr: String,
+        amount_base: String,
+    },
+}
+
+fn read_u8_at(b: &[u8], off: usize) -> Option<u8> {
+    b.get(off).copied()
+}
+
+/// Decode a raw contract log emitted by `bbc-nft-mint`.
+pub fn decode_mint_event(topic: &[u8; 32], data: &[u8]) -> Option<MintEvent> {
+    match topic_name(topic) {
+        "MintConfigured" if data.len() == 186 => Some(MintEvent::MintConfigured {
+            treasury: read_hex32_at(data, 0)?,
+            coll_id: read_hex32_at(data, 32)?,
+            mint_price_base: read_u128_at(data, 64)?.to_string(),
+            max_supply: read_u64_at(data, 80)?,
+            royalty_bps: read_u16_at(data, 88)?,
+        }),
+        "CollectionCreated" if data.len() >= 35 => {
+            let coll_id = read_hex32_at(data, 0)?;
+            let name_len = usize::from(read_u8_at(data, 32)?);
+            let name_end = 33usize.checked_add(name_len)?;
+            let name = core::str::from_utf8(data.get(33..name_end)?)
+                .ok()?
+                .to_string();
+            let uri_len = usize::from(read_u16_at(data, name_end)?);
+            let uri_start = name_end.checked_add(2)?;
+            let uri_end = uri_start.checked_add(uri_len)?;
+            if uri_end != data.len() {
+                return None;
+            }
+            let base_uri = core::str::from_utf8(data.get(uri_start..uri_end)?)
+                .ok()?
+                .to_string();
+            Some(MintEvent::CollectionCreated {
+                coll_id,
+                name,
+                base_uri,
+            })
+        }
+        "Minted" if data.len() >= 98 => {
+            let coll_id = read_hex32_at(data, 0)?;
+            let token_id = read_u64_at(data, 32)?;
+            let minter = read_hex32_at(data, 40)?;
+            let price_base = read_u128_at(data, 72)?.to_string();
+            let remaining = read_u64_at(data, 88)?;
+            let uri_len = usize::from(read_u16_at(data, 96)?);
+            let uri_end = 98usize.checked_add(uri_len)?;
+            if uri_end != data.len() {
+                return None;
+            }
+            let metadata_uri = core::str::from_utf8(data.get(98..uri_end)?)
+                .ok()?
+                .to_string();
+            Some(MintEvent::Minted {
+                coll_id,
+                token_id,
+                minter,
+                price_base,
+                remaining,
+                metadata_uri,
+            })
+        }
+        "SalePaused" => Some(MintEvent::SalePaused),
+        "SaleUnpaused" => Some(MintEvent::SaleUnpaused),
+        "Withdrawn" if data.len() == 48 => Some(MintEvent::Withdrawn {
+            addr: read_hex32_at(data, 0)?,
+            amount_base: read_u128_at(data, 32)?.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 /// Decode a raw contract log `(topic[32], data)` emitted by `bbc-nft-market`.
 pub fn decode_market_event(topic: &[u8; 32], data: &[u8]) -> Option<MarketEvent> {
     match topic_name(topic) {
@@ -444,5 +616,32 @@ mod tests {
         let args = encode_m2_create_collection(&[0xAA; 32], 0, 500, &[0xBB; 32], "Genesis");
         assert!(args.is_ok());
         assert_eq!(args.map(|v| v.len()), Ok(68 + 7));
+    }
+
+    #[test]
+    fn decode_minted_event_layout() {
+        let mut topic = [0u8; 32];
+        let name = b"Minted";
+        if let Some(dst) = topic.get_mut(..name.len()) {
+            dst.copy_from_slice(name);
+        }
+        let uri = b"ipfs://example/7.json";
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0x11; 32]);
+        data.extend_from_slice(&7u64.to_le_bytes());
+        data.extend_from_slice(&[0x22; 32]);
+        data.extend_from_slice(&ONE_BBC.to_le_bytes());
+        data.extend_from_slice(&326u64.to_le_bytes());
+        data.extend_from_slice(&(uri.len() as u16).to_le_bytes());
+        data.extend_from_slice(uri);
+        let ev = decode_mint_event(&topic, &data);
+        assert!(matches!(
+            ev,
+            Some(MintEvent::Minted {
+                token_id: 7,
+                remaining: 326,
+                ..
+            })
+        ));
     }
 }

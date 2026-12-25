@@ -303,6 +303,7 @@ pub async fn sync_once_with<S: ChainSource + Send>(
     src: &mut S,
     db: &SharedDb,
     market_contract: &str,
+    mint_contract: &str,
 ) -> Result<u64, String> {
     let info = src.call("bbc_chainInfo", json!({})).await?;
     let best_height = info
@@ -326,7 +327,7 @@ pub async fn sync_once_with<S: ChainSource + Send>(
         (g.indexed_height(), g.needs_hash_rebuild().map_err(db_err)?)
     };
 
-    if market_contract.is_empty() {
+    if market_contract.is_empty() && mint_contract.is_empty() {
         return Ok(cur_height);
     }
 
@@ -377,7 +378,25 @@ pub async fn sync_once_with<S: ChainSource + Send>(
 
     let from = cur_height.saturating_add(1);
     let to = best_height.min(from.saturating_add(MAX_LOG_SPAN.saturating_sub(1)));
-    let (mut logs, unavailable) = fetch_all_logs(src, market_contract, from, to).await?;
+    let mut logs = Vec::new();
+    let mut unavailable: Vec<u64> = Vec::new();
+    if !market_contract.is_empty() {
+        let (market_logs, market_unavail) = fetch_all_logs(src, market_contract, from, to).await?;
+        logs.extend(market_logs);
+        unavailable.extend(market_unavail);
+    }
+    if !mint_contract.is_empty() {
+        let (mint_logs, mint_unavail) = fetch_all_logs(src, mint_contract, from, to).await?;
+        logs.extend(mint_logs);
+        for h in mint_unavail {
+            if !unavailable.contains(&h) {
+                unavailable.push(h);
+            }
+        }
+    }
+    logs.sort_by_key(|l| (l.height, l.tx_index, l.log_index));
+    unavailable.sort_unstable();
+    unavailable.dedup();
 
     // Never advance past a block whose events the node could not serve.
     let safe_to = match unavailable.iter().copied().filter(|h| *h >= from).min() {
@@ -444,16 +463,29 @@ pub async fn sync_once_with<S: ChainSource + Send>(
 }
 
 impl RpcClient {
-    pub async fn sync_once(&mut self, db: &SharedDb, market_contract: &str) -> Result<u64, String> {
-        sync_once_with(self, db, market_contract).await
+    pub async fn sync_once(
+        &mut self,
+        db: &SharedDb,
+        market_contract: &str,
+        mint_contract: &str,
+    ) -> Result<u64, String> {
+        sync_once_with(self, db, market_contract, mint_contract).await
     }
 }
 
-pub async fn run_sync_loop(rpc_url: String, db: SharedDb, market_contract: String) {
+pub async fn run_sync_loop(
+    rpc_url: String,
+    db: SharedDb,
+    market_contract: String,
+    mint_contract: String,
+) {
     let mut client = RpcClient::new(rpc_url.clone());
     info!("BBC NFT indexer sync loop started (rpc={rpc_url})");
     loop {
-        match client.sync_once(&db, &market_contract).await {
+        match client
+            .sync_once(&db, &market_contract, &mint_contract)
+            .await
+        {
             Ok(_) => sleep(Duration::from_secs(6)).await,
             Err(e) => {
                 warn!("BBC RPC sync idle (waiting for node): {e}");
@@ -768,7 +800,7 @@ mod tests {
         );
         node.logs
             .insert(3, vec![log_json(3, "b3", "ListingCancelled", &id_only(1))]);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(3));
         let pages = node
             .requests
@@ -835,7 +867,7 @@ mod tests {
             )],
         );
         node.unavailable.push(2);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(1));
         let h = db.lock().ok().map(|g| g.indexed_height());
         assert_eq!(h, Some(1));
@@ -851,7 +883,7 @@ mod tests {
         );
         // Once the node can serve block 2 again, indexing resumes and catches up.
         node.unavailable.clear();
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(4));
         assert!(
             snapshot(&db)
@@ -902,7 +934,7 @@ mod tests {
                 &bid(1, 0xb2, 3_000_000_000_000_000, 110),
             )],
         );
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(4));
         let pre_fork = snapshot(&db);
         assert!(
@@ -928,7 +960,7 @@ mod tests {
                 log_json(5, "a5", "ListingCancelled", &id_only(9)),
             ],
         );
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(5));
         let branch_a = snapshot(&db);
         assert_ne!(branch_a, pre_fork);
@@ -949,7 +981,7 @@ mod tests {
         node.blocks.insert(5, "f5".to_string());
         node.logs
             .insert(5, vec![log_json(5, "f5", "ListingCancelled", &id_only(1))]);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(5));
         let branch_b = snapshot(&db);
         assert!(
@@ -977,7 +1009,7 @@ mod tests {
         // A same-height reorg to an empty block 5 restores exactly the pre-fork state.
         node.blocks.insert(5, "g5".to_string());
         node.logs.remove(&5);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(5));
         assert_eq!(snapshot(&db), pre_fork);
     }
@@ -1001,7 +1033,10 @@ mod tests {
         );
         node.logs
             .insert(3, vec![log_json(3, "a3", "ListingCancelled", &id_only(1))]);
-        assert_eq!(sync_once_with(&mut node, &db, CONTRACT).await.ok(), Some(3));
+        assert_eq!(
+            sync_once_with(&mut node, &db, CONTRACT, "").await.ok(),
+            Some(3)
+        );
         assert!(
             snapshot(&db)
                 .lines()
@@ -1012,7 +1047,10 @@ mod tests {
         node.blocks.insert(2, "f2".to_string());
         node.logs.remove(&2);
         node.logs.remove(&3);
-        assert_eq!(sync_once_with(&mut node, &db, CONTRACT).await.ok(), Some(2));
+        assert_eq!(
+            sync_once_with(&mut node, &db, CONTRACT, "").await.ok(),
+            Some(2)
+        );
         let snap = snapshot(&db);
         assert!(!snap.contains("L|1|"), "{snap}");
         assert_eq!(db.lock().ok().map(|g| g.indexed_height()), Some(2));
@@ -1043,12 +1081,17 @@ mod tests {
                 &auction_created(1, 0xa2, 0xc2, 2),
             )],
         );
-        assert_eq!(sync_once_with(&mut node, &db, CONTRACT).await.ok(), Some(2));
+        assert_eq!(
+            sync_once_with(&mut node, &db, CONTRACT, "").await.ok(),
+            Some(2)
+        );
 
         let state = crate::api::AppState {
             db: Arc::clone(&db),
             mode: "mainnet".to_string(),
             market_contract: CONTRACT.to_string(),
+            mint_contract: String::new(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
         };
         let app = crate::api::build_router(state);
         let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
@@ -1161,7 +1204,10 @@ mod tests {
         node.blocks.insert(3, "b3".to_string());
         node.logs
             .insert(3, vec![log_json(3, "b3", "ListingActivated", &id_only(1))]);
-        assert_eq!(sync_once_with(&mut node, &db, CONTRACT).await.ok(), Some(3));
+        assert_eq!(
+            sync_once_with(&mut node, &db, CONTRACT, "").await.ok(),
+            Some(3)
+        );
         let (_, listings) = get("/api/v1/listings".to_string()).await;
         assert_eq!(
             listings
@@ -1192,14 +1238,17 @@ mod tests {
                 &listing_created(1, 0xa1, 0xc1, 1, 5_000_000_000_000_000),
             )],
         );
-        assert_eq!(sync_once_with(&mut node, &db, CONTRACT).await.ok(), Some(3));
+        assert_eq!(
+            sync_once_with(&mut node, &db, CONTRACT, "").await.ok(),
+            Some(3)
+        );
         let before = snapshot(&db);
 
         // Same-height reorg at the tip, but bbc_getBlock fails transiently during the walk.
         node.blocks.insert(3, "f3".to_string());
         node.fail_blocks.push(3);
         node.fail_blocks.push(2);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert!(r.is_err(), "transient RPC error must fail the tick: {r:?}");
         assert_eq!(snapshot(&db), before);
         assert_eq!(db.lock().ok().map(|g| g.indexed_height()), Some(3));
@@ -1209,7 +1258,7 @@ mod tests {
         // Fork also replaces block 2 (which held the listing), so the ancestor is height 1.
         node.blocks.insert(2, "f2".to_string());
         node.logs.remove(&2);
-        let r = sync_once_with(&mut node, &db, CONTRACT).await;
+        let r = sync_once_with(&mut node, &db, CONTRACT, "").await;
         assert_eq!(r.ok(), Some(3));
         assert!(!snapshot(&db).contains("L|1|"));
     }
