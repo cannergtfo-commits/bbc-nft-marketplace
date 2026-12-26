@@ -7,7 +7,10 @@ use crate::codec::{
     encode_make_collection_offer, encode_make_offer, encode_mint_init, encode_offer_item,
     encode_u64_id, parse_hex32, parse_u128, sha3_256_hex,
 };
-use crate::db::{HealthDto, SharedDb, clamp_list_limit};
+use crate::db::{
+    CollectionItemSort, HealthDto, SharedDb, clamp_collection_items_limit,
+    clamp_collection_items_offset, clamp_list_limit,
+};
 use crate::ipfs::{cid_path_ok, fetch_bytes, ipfs_to_http, parse_metadata_json};
 use axum::{
     Json, Router,
@@ -72,6 +75,13 @@ pub struct ListQuery {
 #[derive(Deserialize)]
 pub struct ProfileQuery {
     pub collection: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CollectionQuery {
+    pub sort: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 /// BBC bech32m (`bbc1` / `tbbc1` / `rbbc1`) or a 64-char hex identity used by the indexer.
@@ -303,11 +313,26 @@ async fn list_collections(State(st): State<AppState>, Query(q): Query<ListQuery>
     }
 }
 
-async fn get_collection(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+async fn get_collection(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<CollectionQuery>,
+) -> Response {
+    let Some(sort) = CollectionItemSort::parse(q.sort.as_deref()) else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid sort; use price_asc, price_desc, or id",
+        );
+    };
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
     };
-    match db.get_collection(&id) {
+    match db.get_collection_items(
+        &id,
+        sort,
+        clamp_collection_items_limit(q.limit),
+        clamp_collection_items_offset(q.offset),
+    ) {
         Ok(Some(c)) => Json(c).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "collection not found"),
         Err(e) => db_err_resp("api", e),
@@ -2243,6 +2268,119 @@ mod tests {
             acct_body.get("address_hex").and_then(|v| v.as_str()),
             Some(minter_hex)
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn collection_items_default_to_lowest_listed_price_and_paginate() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        let coll = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        let default_resp = client
+            .get(format!("{base}/api/v1/collections/{coll}"))
+            .send()
+            .await;
+        assert!(default_resp.is_ok());
+        if let Ok(r) = default_resp {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let ids: Vec<u64> = body
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|it| it.get("item_id").and_then(|v| v.as_u64()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Demo collection: item 1 listed at 12 BBC, item 3 listed at 18 BBC, item 2 auction-only.
+            assert_eq!(ids, vec![1, 3, 2], "{body}");
+            assert_eq!(
+                body.get("items_sort").and_then(|v| v.as_str()),
+                Some("price_asc")
+            );
+        }
+
+        let page_resp = client
+            .get(format!(
+                "{base}/api/v1/collections/{coll}?sort=price_asc&limit=2&offset=1"
+            ))
+            .send()
+            .await;
+        assert!(page_resp.is_ok());
+        if let Ok(r) = page_resp {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let ids: Vec<u64> = body
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|it| it.get("item_id").and_then(|v| v.as_u64()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(ids, vec![3, 2], "{body}");
+            assert_eq!(body.get("items_offset").and_then(|v| v.as_i64()), Some(1));
+            assert_eq!(body.get("items_limit").and_then(|v| v.as_i64()), Some(2));
+        }
+
+        let id_resp = client
+            .get(format!("{base}/api/v1/collections/{coll}?sort=id"))
+            .send()
+            .await;
+        assert!(id_resp.is_ok());
+        if let Ok(r) = id_resp {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let ids: Vec<u64> = body
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|it| it.get("item_id").and_then(|v| v.as_u64()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(ids, vec![1, 2, 3], "{body}");
+        }
+
+        let bad = client
+            .get(format!("{base}/api/v1/collections/{coll}?sort=random"))
+            .send()
+            .await;
+        assert!(bad.is_ok());
+        if let Ok(r) = bad {
+            assert_eq!(r.status(), 400);
+        }
+
         server.abort();
     }
 }

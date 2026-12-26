@@ -1245,6 +1245,44 @@ async function renderAuctions() {
   bindCardClicks(app);
 }
 
+function listingPriceBase(it) {
+  if (!it || !it.listing || it.listing.price_base == null || it.listing.price_base === "") return null;
+  try {
+    return BigInt(it.listing.price_base);
+  } catch {
+    return null;
+  }
+}
+
+function compareCollectionItemId(a, b) {
+  const as = String(a.item_id ?? "");
+  const bs = String(b.item_id ?? "");
+  if (as.length !== bs.length) return as.length - bs.length;
+  if (as < bs) return -1;
+  if (as > bs) return 1;
+  return 0;
+}
+
+function sortCollectionItems(list, sort) {
+  const copy = (list || []).slice();
+  if (sort === "id") {
+    copy.sort(compareCollectionItemId);
+    return copy;
+  }
+  const descending = sort === "price_desc";
+  copy.sort((a, b) => {
+    const pa = listingPriceBase(a);
+    const pb = listingPriceBase(b);
+    if (pa === null && pb === null) return compareCollectionItemId(a, b);
+    if (pa === null) return 1;
+    if (pb === null) return -1;
+    if (pa === pb) return compareCollectionItemId(a, b);
+    if (descending) return pa < pb ? 1 : -1;
+    return pa < pb ? -1 : 1;
+  });
+  return copy;
+}
+
 function collectionOffersPanelHtml(c, offers, items) {
   const sorted = sortOffersDesc(offers, "price_base");
   const rows = sorted.length
@@ -1363,13 +1401,20 @@ function bindCollectionOfferActions(c, offers, items) {
   });
 }
 
+async function fetchCollectionPage(collId, sort) {
+  const params = new URLSearchParams();
+  params.set("sort", sort || "price_asc");
+  params.set("limit", "500");
+  return apiGet("/api/v1/collections/" + encodeURIComponent(collId) + "?" + params.toString());
+}
+
 async function renderCollection(collId) {
   setActiveNav("explore");
   const app = document.getElementById("app");
   app.innerHTML = '<div class="loading-box">Loading collection...</div>';
-  const data = await apiGet("/api/v1/collections/" + encodeURIComponent(collId));
+  const data = await fetchCollectionPage(collId, "price_asc");
   const c = data.collection;
-  const allItems = data.items || [];
+  let allItems = data.items || [];
 
   // Collect distinct traits
   const traitValues = new Set();
@@ -1381,7 +1426,7 @@ async function renderCollection(collId) {
     const status = document.querySelector('input[name="f-status"]:checked')?.value || "all";
     const maxBbc = parseFloat(document.getElementById("f-max-bbc")?.value || "");
     const trait = document.getElementById("f-trait")?.value || "";
-    const sort = document.getElementById("f-sort")?.value || "id";
+    const sort = document.getElementById("f-sort")?.value || "price_asc";
 
     let list = allItems.filter((it) => {
       if (status === "buy" && !it.listing) return false;
@@ -1396,12 +1441,7 @@ async function renderCollection(collId) {
       }
       return true;
     });
-
-    if (sort === "price_asc") {
-      list.sort((a, b) => (parseFloat(a.listing?.price_bbc || "999999999") - parseFloat(b.listing?.price_bbc || "999999999")));
-    } else if (sort === "price_desc") {
-      list.sort((a, b) => (parseFloat(b.listing?.price_bbc || "0") - parseFloat(a.listing?.price_bbc || "0")));
-    }
+    list = sortCollectionItems(list, sort);
 
     const grid = document.getElementById("coll-items-grid");
     grid.innerHTML = list.length
@@ -1459,7 +1499,7 @@ async function renderCollection(collId) {
     Array.from(traitValues).map((t) => '<option value="' + esc(t) + '">' + esc(t) + "</option>").join("") +
     "</select></div>" +
     '<div class="filter-group"><h4>Sort</h4>' +
-    '<select id="f-sort"><option value="id">Item ID</option><option value="price_asc">Low to High</option><option value="price_desc">High to Low</option></select>' +
+    '<select id="f-sort"><option value="price_asc" selected>Listed: Low to High</option><option value="id">Item ID</option><option value="price_desc">High to Low</option></select>' +
     "</div>" +
     "</aside>" +
     '<div class="card-grid" id="coll-items-grid" style="grid-template-columns:repeat(3,1fr)"></div>' +
@@ -1470,10 +1510,23 @@ async function renderCollection(collId) {
     document.getElementById("copy-coll-id").textContent = "Copied ID!";
   };
   bindCollectionOfferActions(c, data.collection_offers || [], allItems);
-  document.querySelectorAll('input[name="f-status"], #f-max-bbc, #f-trait, #f-sort').forEach((el) => {
+  document.querySelectorAll('input[name="f-status"], #f-max-bbc, #f-trait').forEach((el) => {
     el.addEventListener("input", drawItems);
     el.addEventListener("change", drawItems);
   });
+  const sortEl = document.getElementById("f-sort");
+  if (sortEl) {
+    sortEl.addEventListener("change", async () => {
+      const sort = sortEl.value || "price_asc";
+      try {
+        const next = await fetchCollectionPage(collId, sort);
+        allItems = next.items || [];
+      } catch {
+        // Keep the currently loaded window if the sorted refetch fails.
+      }
+      drawItems();
+    });
+  }
   bindArtFallbacks(app);
   drawItems();
 }
