@@ -183,11 +183,34 @@ function showOfferFormModal(title, fieldsHtml, onSubmit) {
 }
 
 async function encodeTransferTo(collId, itemId, toAddr) {
+  const rawTo = String(toAddr || "").trim();
+  const hexTo = /^[0-9a-fA-F]{64}$/.test(rawTo) ? rawTo.toLowerCase() : decodeBbcAddress(rawTo);
+  if (!hexTo) throw new Error("Escrow contract address is unavailable or invalid.");
   return apiPost("/api/v1/tx/encode/transfer-nft", {
     coll_id: collId,
     item_id: Number(itemId),
-    to: toAddr,
+    to: hexTo,
     amount: "1",
+  });
+}
+
+function readLeUintHex(hex) {
+  let v = 0n;
+  for (let i = hex.length - 2; i >= 0; i -= 2) {
+    v = (v << 8n) | BigInt("0x" + hex.slice(i, i + 2));
+  }
+  return v.toString();
+}
+
+async function openStep2DepositModal(collId, itemId, escrowAddr, title, opts = {}) {
+  if (!escrowAddr) {
+    alert("Escrow contract address is not configured yet.");
+    return;
+  }
+  const enc = await encodeTransferTo(collId, itemId, escrowAddr);
+  showTxPayloadModal(title || "Step 2/2: Deposit NFT to Escrow", enc, {
+    buttonLabel: "Sign & Deposit NFT with Blazar Extension",
+    ...opts,
   });
 }
 
@@ -300,12 +323,16 @@ function closeModal() {
   document.getElementById("modal-backdrop").classList.add("hidden");
 }
 
-function showTxPayloadModal(title, encoded) {
+function showTxPayloadModal(title, encoded, opts = {}) {
   const jsonText = JSON.stringify(encoded, null, 2);
-  const extPanel = extensionTxPanelHtml(encoded);
+  const extPanel = extensionTxPanelHtml(encoded, opts);
+  const prevBanner = opts && opts.prevStepBanner
+    ? '<div class="ext-tx-result" style="margin-bottom:12px">' + esc(opts.prevStepBanner) + "</div>"
+    : "";
   openModal(
     title,
-    extPanel +
+    prevBanner +
+      extPanel +
       (extPanel ? '<h4 class="tx-fallback-head">Unsigned payload (fallback)</h4>' : "") +
       '<p style="margin-top:0;color:var(--text-muted);font-size:0.9rem">' +
       esc(encoded.note || "Unsigned BBC transaction payload") +
@@ -321,7 +348,7 @@ function showTxPayloadModal(title, encoded) {
     document.getElementById("copy-tx-btn").textContent = "Copied!";
   };
   document.getElementById("close-tx-btn").onclick = closeModal;
-  bindExtensionTxPanel(encoded);
+  bindExtensionTxPanel(encoded, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -911,10 +938,34 @@ async function restoreExtensionSession() {
 function buildExtensionTx(encoded) {
   if (!encoded || typeof encoded !== "object") return { reason: "No transaction payload." };
   if (encoded.module !== undefined && encoded.module !== null) {
+    if (
+      encoded.action_type === "NativeCall" &&
+      Number(encoded.module) === 2 &&
+      Number(encoded.method) === 5
+    ) {
+      const cleanHex = String(encoded.args_hex ?? "").trim().replace(/^0x/, "").toLowerCase();
+      if (!/^[0-9a-f]{176}$/.test(cleanHex)) {
+        return { reason: "The encoded NFT transfer payload is malformed. Use the unsigned payload below." };
+      }
+      const collId = cleanHex.slice(0, 64);
+      const itemId = readLeUintHex(cleanHex.slice(64, 80));
+      const toHex = cleanHex.slice(80, 144);
+      const amount = readLeUintHex(cleanHex.slice(144, 176));
+      const to = encodeBbcAddress(toHex, "bbc") || toHex;
+      return {
+        tx: {
+          type: "nftTransfer",
+          collId,
+          itemId,
+          to,
+          amount,
+        },
+      };
+    }
     return {
       reason:
         "This is a native Module-" + String(encoded.module).slice(0, 4) +
-        " transaction. The Blazar Extension signs contract calls and plain BBC transfers only, so copy the unsigned payload below and sign it with Blazar Wallet or bbc-sdk.",
+        " transaction. The Blazar Extension signs contract calls, plain BBC transfers, and Module-2 NFT transfers only, so copy the unsigned payload below and sign it with Blazar Wallet or bbc-sdk.",
     };
   }
   if (encoded.action_type !== "CallContract") {
@@ -962,7 +1013,7 @@ function baseToBbcText(base) {
   }
 }
 
-function extensionTxPanelHtml(encoded) {
+function extensionTxPanelHtml(encoded, opts = {}) {
   if (!isExtensionMode()) return "";
   const built = buildExtensionTx(encoded);
   if (!built.tx) {
@@ -974,15 +1025,24 @@ function extensionTxPanelHtml(encoded) {
     );
   }
   const tx = built.tx;
+  const btnText = (opts && opts.buttonLabel) || (tx.type === "nftTransfer" ? "Sign & Deposit NFT with Blazar Extension" : "Sign & Send with Blazar Extension");
+  const detailsHtml =
+    tx.type === "nftTransfer"
+      ? '<div class="kv-row"><span>Action</span><span>Native Module-2 NFT Transfer</span></div>' +
+        '<div class="kv-row"><span>Collection ID</span><span class="mono">' + esc(shortHex(tx.collId)) + "</span></div>" +
+        '<div class="kv-row"><span>Item ID</span><span class="mono">#' + esc(tx.itemId) + "</span></div>" +
+        '<div class="kv-row"><span>Escrow Recipient</span><span class="mono">' + esc(tx.to) + "</span></div>" +
+        '<div class="kv-row"><span>Amount</span><span class="mono">' + esc(tx.amount) + "</span></div>"
+      : '<div class="kv-row"><span>Contract</span><span class="mono">' + esc(tx.contract) + "</span></div>" +
+        '<div class="kv-row"><span>Entry</span><span class="mono">' + esc(tx.entry) + "</span></div>" +
+        '<div class="kv-row"><span>Value</span><span>' + esc(baseToBbcText(tx.valueBase)) + " BBC</span></div>" +
+        '<div class="kv-row"><span>Max storage deposit</span><span>' + esc(baseToBbcText(tx.maxStorageDeposit)) + " BBC (cap, refundable)</span></div>";
   return (
     '<div class="ext-tx-panel" id="ext-tx-panel">' +
     "<h4>Sign with Blazar Extension</h4>" +
-    '<div class="kv-row"><span>Contract</span><span class="mono">' + esc(tx.contract) + "</span></div>" +
-    '<div class="kv-row"><span>Entry</span><span class="mono">' + esc(tx.entry) + "</span></div>" +
-    '<div class="kv-row"><span>Value</span><span>' + esc(baseToBbcText(tx.valueBase)) + " BBC</span></div>" +
-    '<div class="kv-row"><span>Max storage deposit</span><span>' + esc(baseToBbcText(tx.maxStorageDeposit)) + " BBC (cap, refundable)</span></div>" +
+    detailsHtml +
     '<div class="wallet-actions" style="margin-top:12px">' +
-    '<button class="btn-primary" id="ext-sign-btn">Sign &amp; Send with Blazar Extension</button>' +
+    '<button class="btn-primary" id="ext-sign-btn">' + esc(btnText) + "</button>" +
     '<button class="btn-secondary hidden" id="ext-refresh-btn">Refresh marketplace</button>' +
     "</div>" +
     '<p id="ext-tx-status" class="wallet-status" role="status" aria-live="polite"></p>' +
@@ -1013,7 +1073,7 @@ async function refreshMarketplaceView() {
   }
 }
 
-function bindExtensionTxPanel(encoded) {
+function bindExtensionTxPanel(encoded, opts = {}) {
   const btn = document.getElementById("ext-sign-btn");
   if (!btn) return;
   const refreshBtn = document.getElementById("ext-refresh-btn");
@@ -1087,14 +1147,28 @@ function bindExtensionTxPanel(encoded) {
       }
       btn.textContent = "Submitted";
       if (refreshBtn) refreshBtn.classList.remove("hidden");
-      setTimeout(() => refreshMarketplaceView(), EXT_REFRESH_DELAY_MS);
+      if (opts && typeof opts.nextStep === "function") {
+        extSetStatus("ext-tx-status", "Submitted! Advancing to next step…", "waiting");
+        try {
+          await opts.nextStep(txid);
+        } catch (nextErr) {
+          extSetStatus("ext-tx-status", "Submitted, but failed to prepare next step: " + extErrorMessage(nextErr), "error");
+        }
+      } else {
+        setTimeout(() => refreshMarketplaceView(), EXT_REFRESH_DELAY_MS);
+      }
     } catch (err) {
       if (seq !== extTxSeq) return;
       const msg = extErrorMessage(err);
       const rejected = /rejected/i.test(msg);
+      const unsupportedNft =
+        built.tx.type === "nftTransfer" &&
+        /unsupported transaction type|nftTransfer|unknown transaction type/i.test(msg);
       extSetStatus(
         "ext-tx-status",
-        (rejected ? "Transaction not approved: " : "Transaction failed: ") + msg,
+        unsupportedNft
+          ? "Your Blazar Chrome Extension (v0.1.0) does not support native NFT transfers yet. Reload the updated Blazar Chrome Extension (v0.1.1+) to deposit in one click, or copy the unsigned payload below."
+          : (rejected ? "Transaction not approved: " : "Transaction failed: ") + msg,
         "error"
       );
       btn.disabled = false;
@@ -1394,7 +1468,29 @@ function bindCollectionOfferActions(c, offers, items) {
             offer_id: offer.id,
             item_id: itemId,
           });
-          showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc);
+          showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc, {
+            nextStep: async (tx1) => {
+              await openStep2DepositModal(
+                c.id,
+                itemId,
+                state.health?.offers_contract,
+                "Step 2/3: Deposit NFT to Escrow",
+                {
+                  prevStepBanner: "Step 1 submitted" + (tx1 ? " (" + shortHex(tx1) + ")" : "") + ". Now deposit your NFT into the offers escrow contract.",
+                  nextStep: async (tx2) => {
+                    const fin = await apiPost("/api/v1/tx/encode/finalize-accept-collection-offer", {
+                      offer_id: offer.id,
+                      item_id: itemId,
+                    });
+                    showTxPayloadModal("Step 3/3: Finalize Collection Offer Accept", fin, {
+                      buttonLabel: "Sign & Finalize with Blazar Extension",
+                      prevStepBanner: "Step 2 NFT deposit submitted" + (tx2 ? " (" + shortHex(tx2) + ")" : "") + ". Finalize to receive your BBC proceeds.",
+                    });
+                  },
+                }
+              );
+            },
+          });
         }
       );
     };
@@ -1546,26 +1642,42 @@ async function renderItem(collId, itemId) {
   const art = itemArtSrc(it);
   let actionHtml = "";
   if (it.listing) {
+    const isPending = it.listing.status === "pending";
     actionHtml =
-      '<div style="font-size:0.84rem;color:var(--text-muted)">Fixed-Price Listing #' + esc(it.listing.id) + (it.listing.status === "pending" ? " · Pending NFT deposit" : "") + "</div>" +
+      '<div style="font-size:0.84rem;color:var(--text-muted)">Fixed-Price Listing #' + esc(it.listing.id) + (isPending ? " · Pending NFT deposit" : "") + "</div>" +
       '<div style="font-size:1.7rem;font-weight:800;margin:4px 0 14px">' + esc(it.listing.price_bbc) + " BBC</div>" +
-      '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
-      '<button class="btn-primary" id="btn-buy-now">Buy Now (Encode Tx)</button>' +
-      '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
-      "</div>";
+      (isPending
+        ? '<p style="margin:0 0 12px;color:var(--text-muted);font-size:0.9rem">Awaiting seller NFT deposit to escrow. This listing cannot be purchased until Step 2 is completed.</p>' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+          '<button class="btn-primary" id="btn-complete-deposit">Complete NFT Deposit (Step 2)</button>' +
+          '<button class="btn-secondary" disabled title="Awaiting seller NFT deposit">Buy Now (Pending Deposit)</button>' +
+          '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+          "</div>"
+        : '<div style="display:flex;gap:10px;flex-wrap:wrap">' +
+          '<button class="btn-primary" id="btn-buy-now">Buy Now (Encode Tx)</button>' +
+          '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+          "</div>");
   } else if (it.auction) {
     const a = it.auction;
+    const isPending = a.status === "pending";
     actionHtml =
-      '<div style="font-size:0.84rem;color:var(--text-muted)">Live English Auction #' + esc(a.id) + (a.status === "pending" ? " · Pending NFT deposit" : "") + " · Ends in " + esc(blocksToEta(a.blocks_remaining)) + "</div>" +
+      '<div style="font-size:0.84rem;color:var(--text-muted)">Live English Auction #' + esc(a.id) + (isPending ? " · Pending NFT deposit" : "") + " · Ends in " + esc(blocksToEta(a.blocks_remaining)) + "</div>" +
       '<div style="font-size:1.55rem;font-weight:800;margin:4px 0 12px">' +
       (Number(a.highest_bid_base) > 0 ? "Highest Bid: " + esc(a.highest_bid_bbc) + " BBC" : "Reserve: " + esc(a.reserve_bbc) + " BBC") +
       "</div>" +
-      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
-      '<input type="number" id="bid-bbc-input" min="0.001" step="0.1" placeholder="Bid in BBC" style="width:150px;padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);color:var(--text)" />' +
-      '<button class="btn-primary" id="btn-place-bid">Place Bid (Encode Tx)</button>' +
-      '<button class="btn-secondary" id="btn-settle-auction">Settle Auction</button>' +
-      '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
-      "</div>";
+      (isPending
+        ? '<p style="margin:0 0 12px;color:var(--text-muted);font-size:0.9rem">Awaiting seller NFT deposit to escrow. Bids cannot be placed until Step 2 is completed.</p>' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+          '<button class="btn-primary" id="btn-complete-deposit">Complete NFT Deposit (Step 2)</button>' +
+          '<button class="btn-secondary" disabled title="Awaiting seller NFT deposit">Place Bid (Pending Deposit)</button>' +
+          '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+          "</div>"
+        : '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+          '<input type="number" id="bid-bbc-input" min="0.001" step="0.1" placeholder="Bid in BBC" style="width:150px;padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft);color:var(--text)" />' +
+          '<button class="btn-primary" id="btn-place-bid">Place Bid (Encode Tx)</button>' +
+          '<button class="btn-secondary" id="btn-settle-auction">Settle Auction</button>' +
+          '<button class="btn-secondary" id="btn-make-offer">Make Offer</button>' +
+          "</div>");
   } else {
     actionHtml =
       '<div style="color:var(--text-muted);margin-bottom:12px">Not currently listed. Anyone can still place an escrowed BBC offer on this NFT.</div>' +
@@ -1640,6 +1752,22 @@ async function renderItem(collId, itemId) {
     "</div></div>";
   bindArtFallbacks(app);
 
+  const depBtn = document.getElementById("btn-complete-deposit");
+  if (depBtn) {
+    depBtn.onclick = async () => {
+      try {
+        await openStep2DepositModal(
+          it.coll_id,
+          it.item_id,
+          state.health?.market_contract,
+          "Step 2/2: Deposit NFT to Escrow"
+        );
+      } catch (e) {
+        alert(e.message || "Failed to encode NFT deposit");
+      }
+    };
+  }
+
   const buyBtn = document.getElementById("btn-buy-now");
   if (buyBtn && it.listing) {
     buyBtn.onclick = async () => {
@@ -1710,8 +1838,28 @@ async function renderItem(collId, itemId) {
   });
   document.querySelectorAll(".btn-accept-offer").forEach((btn) => {
     btn.onclick = async () => {
-      const enc = await apiPost("/api/v1/tx/encode/prepare-accept-offer", { id: Number(btn.dataset.id) });
-      showTxPayloadModal("Step 1/3: Prepare Accept Offer #" + btn.dataset.id, enc);
+      const offerId = Number(btn.dataset.id);
+      const enc = await apiPost("/api/v1/tx/encode/prepare-accept-offer", { id: offerId });
+      showTxPayloadModal("Step 1/3: Prepare Accept Offer #" + offerId, enc, {
+        nextStep: async (tx1) => {
+          await openStep2DepositModal(
+            it.coll_id,
+            it.item_id,
+            state.health?.market_contract,
+            "Step 2/3: Deposit NFT to Escrow",
+            {
+              prevStepBanner: "Step 1 submitted" + (tx1 ? " (" + shortHex(tx1) + ")" : "") + ". Now deposit your NFT into the marketplace escrow contract.",
+              nextStep: async (tx2) => {
+                const fin = await apiPost("/api/v1/tx/encode/finalize-accept-offer", { id: offerId });
+                showTxPayloadModal("Step 3/3: Finalize Accept Offer #" + offerId, fin, {
+                  buttonLabel: "Sign & Finalize with Blazar Extension",
+                  prevStepBanner: "Step 2 NFT deposit submitted" + (tx2 ? " (" + shortHex(tx2) + ")" : "") + ". Finalize to receive your BBC proceeds.",
+                });
+              },
+            }
+          );
+        },
+      });
     };
   });
   const bestBtn = document.getElementById("btn-accept-best-coll");
@@ -1721,7 +1869,29 @@ async function renderItem(collId, itemId) {
         offer_id: bestColl.id,
         item_id: it.item_id,
       });
-      showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc);
+      showTxPayloadModal("Step 1/3: Prepare Collection Offer Accept", enc, {
+        nextStep: async (tx1) => {
+          await openStep2DepositModal(
+            it.coll_id,
+            it.item_id,
+            state.health?.offers_contract,
+            "Step 2/3: Deposit NFT to Escrow",
+            {
+              prevStepBanner: "Step 1 submitted" + (tx1 ? " (" + shortHex(tx1) + ")" : "") + ". Now deposit your NFT into the offers escrow contract.",
+              nextStep: async (tx2) => {
+                const fin = await apiPost("/api/v1/tx/encode/finalize-accept-collection-offer", {
+                  offer_id: bestColl.id,
+                  item_id: it.item_id,
+                });
+                showTxPayloadModal("Step 3/3: Finalize Collection Offer Accept", fin, {
+                  buttonLabel: "Sign & Finalize with Blazar Extension",
+                  prevStepBanner: "Step 2 NFT deposit submitted" + (tx2 ? " (" + shortHex(tx2) + ")" : "") + ". Finalize to receive your BBC proceeds.",
+                });
+              },
+            }
+          );
+        },
+      });
     };
   }
 
@@ -1737,7 +1907,19 @@ async function renderItem(collId, itemId) {
         item_id: it.item_id,
         price_base: base,
       });
-      showTxPayloadModal("Step 1/2: Create Listing Intent", enc);
+      showTxPayloadModal("Step 1/2: Create Listing Intent", enc, {
+        nextStep: async (tx1) => {
+          await openStep2DepositModal(
+            it.coll_id,
+            it.item_id,
+            state.health?.market_contract,
+            "Step 2/2: Deposit NFT to Escrow",
+            {
+              prevStepBanner: "Step 1 listing intent submitted" + (tx1 ? " (" + shortHex(tx1) + ")" : "") + ". Complete Step 2 to deposit your NFT into escrow so buyers can purchase it.",
+            }
+          );
+        },
+      });
     };
   }
 
@@ -1757,7 +1939,19 @@ async function renderItem(collId, itemId) {
         start_height: 0,
         end_height: endH,
       });
-      showTxPayloadModal("Step 1/2: Create English Auction Intent", enc);
+      showTxPayloadModal("Step 1/2: Create English Auction Intent", enc, {
+        nextStep: async (tx1) => {
+          await openStep2DepositModal(
+            it.coll_id,
+            it.item_id,
+            state.health?.market_contract,
+            "Step 2/2: Deposit NFT to Escrow",
+            {
+              prevStepBanner: "Step 1 auction intent submitted" + (tx1 ? " (" + shortHex(tx1) + ")" : "") + ". Complete Step 2 to deposit your NFT into escrow so bidders can bid.",
+            }
+          );
+        },
+      });
     };
   }
 }
@@ -2447,6 +2641,21 @@ function bindProfileActions(root, data, own) {
     };
   }
   if (!own) return;
+  root.querySelectorAll(".btn-complete-deposit").forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      try {
+        await openStep2DepositModal(
+          btn.dataset.coll,
+          Number(btn.dataset.item),
+          state.health?.market_contract,
+          "Step 2/2: Deposit NFT to Escrow"
+        );
+      } catch (e) {
+        alert(e.message || "Failed to encode NFT deposit");
+      }
+    };
+  });
   root.querySelectorAll(".btn-cancel-listing").forEach((btn) => {
     btn.onclick = async (ev) => {
       ev.stopPropagation();
@@ -2562,7 +2771,17 @@ function renderProfileView(data) {
               esc(l.status) +
               "</td><td>" +
               (own
-                ? '<button class="btn-secondary btn-cancel-listing" data-id="' + esc(l.id) + '">Cancel Listing</button>'
+                ? '<div class="offer-actions">' +
+                  (l.status === "pending"
+                    ? '<button class="btn-primary btn-complete-deposit" data-coll="' +
+                      esc(l.coll_id) +
+                      '" data-item="' +
+                      esc(l.item_id) +
+                      '">Complete Deposit</button>'
+                    : "") +
+                  '<button class="btn-secondary btn-cancel-listing" data-id="' +
+                  esc(l.id) +
+                  '">Cancel Listing</button></div>'
                 : "") +
               "</td></tr>"
           )

@@ -12,6 +12,7 @@ pub type SharedDb = Arc<Mutex<Db>>;
 
 pub struct Db {
     conn: Connection,
+    market_contract_hex: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -675,7 +676,20 @@ impl Db {
                 )?;
             }
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            market_contract_hex: String::new(),
+        })
+    }
+
+    /// Configure the marketplace escrow contract address (bech32m or 64-char hex) so native
+    /// Module-2 NFT deposits to escrow automatically activate matching pending listings/auctions.
+    pub fn set_market_contract(&mut self, addr: &str) {
+        if let Ok(c) = crate::addr::normalize_identity(addr)
+            && !c.hex.is_empty()
+        {
+            self.market_contract_hex = c.hex;
+        }
     }
 
     pub fn set_meta(&self, key: &str, val: &str) -> Result<(), rusqlite::Error> {
@@ -758,7 +772,7 @@ impl Db {
                 tx.execute("DELETE FROM indexed_blocks", [])?;
             }
         }
-        Self::rebuild_projections(&tx)?;
+        Self::rebuild_projections(&tx, &self.market_contract_hex)?;
         tx.execute(
             "INSERT INTO sync_state(k, v) VALUES('indexed_height', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -768,7 +782,10 @@ impl Db {
     }
 
     /// Wipe derived projection tables and replay every stored raw event in order.
-    fn rebuild_projections(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    fn rebuild_projections(
+        tx: &rusqlite::Transaction<'_>,
+        market_contract_hex: &str,
+    ) -> Result<(), rusqlite::Error> {
         tx.execute("DELETE FROM listings", [])?;
         tx.execute("DELETE FROM auctions", [])?;
         tx.execute("DELETE FROM offers", [])?;
@@ -898,6 +915,7 @@ impl Db {
                                 from_addr,
                                 to_addr,
                             },
+                            market_contract_hex,
                         )?;
                     }
                 }
@@ -977,7 +995,13 @@ impl Db {
                     }
                 }
                 ApplyNow::Native(op) => {
-                    Self::apply_native_nft_op_on(&tx, op.height, &op.txid, op)?;
+                    Self::apply_native_nft_op_on(
+                        &tx,
+                        op.height,
+                        &op.txid,
+                        op,
+                        &self.market_contract_hex,
+                    )?;
                 }
             }
         }
@@ -1722,6 +1746,7 @@ impl Db {
         height: u64,
         txid: &str,
         op: &crate::native::NativeNftOp,
+        market_contract_hex: &str,
     ) -> Result<(), rusqlite::Error> {
         let h = sql_height(height);
         let item_key_s = item_key(op.item_id);
@@ -1737,6 +1762,22 @@ impl Db {
                      VALUES('Transfer', ?1, ?2, ?3, ?4, '0', ?5, ?6)",
                     params![op.coll_id, item_key_s, op.from_addr, op.to_addr, h, txid],
                 )?;
+                // Native Module-2 deposit to the marketplace escrow contract activates matching
+                // pending listings and auctions (matching on-chain OWNER_OF custody verification).
+                if !market_contract_hex.is_empty()
+                    && op.to_addr.eq_ignore_ascii_case(market_contract_hex)
+                {
+                    conn.execute(
+                        "UPDATE listings SET status = 'active'
+                         WHERE coll_id = ?1 AND item_id = ?2 AND status = 'pending'",
+                        params![op.coll_id, item_key_s],
+                    )?;
+                    conn.execute(
+                        "UPDATE auctions SET status = 'active'
+                         WHERE coll_id = ?1 AND item_id = ?2 AND status = 'pending'",
+                        params![op.coll_id, item_key_s],
+                    )?;
+                }
             }
             crate::native::NativeNftKind::MintTo => {
                 Self::ensure_item_on(conn, &op.coll_id, op.item_id, &op.to_addr, &op.to_addr, h)?;
@@ -4800,5 +4841,147 @@ mod tests {
         assert_eq!(CollectionItemSort::parse(Some("nope")), None);
         assert_eq!(clamp_collection_items_limit(None), MAX_LIST_LIMIT);
         assert_eq!(clamp_collection_items_offset(Some(-3)), 0);
+    }
+
+    #[test]
+    fn native_transfer_to_market_escrow_activates_pending_listing_and_auction() {
+        let mut db = Db::open(":memory:").unwrap();
+        let market_bech32 = "bbc1qprvyfjg42js69gmz4pm44apf4shkth3zwvra2x2nedp4na45muecf0aqxr";
+        let market_hex = "46c22648aaa50d151b1543bad7a14d617b2ef113983ea8ca9e5a1acfb5a6f99c";
+        let other_hex = "bb".repeat(32);
+        let seller = "aa".repeat(32);
+        let coll = "11".repeat(32);
+        db.set_market_contract(market_bech32);
+
+        // Create pending listing #1 for item 31 and pending auction #1 for item 8
+        db.apply_market_event(
+            &MarketEvent::ListingCreated {
+                listing_id: 1,
+                seller: seller.clone(),
+                coll_id: coll.clone(),
+                item_id: 31,
+                price_base: "150000000000000000000".to_string(),
+            },
+            10,
+            "tx_list",
+        )
+        .unwrap();
+        db.apply_market_event(
+            &MarketEvent::AuctionCreated {
+                auction_id: 1,
+                seller: seller.clone(),
+                coll_id: coll.clone(),
+                item_id: 8,
+                reserve_base: "5000000000000000000".to_string(),
+                min_increment_bps: 500,
+                start_height: 10,
+                end_height: 100,
+            },
+            10,
+            "tx_auc",
+        )
+        .unwrap();
+        // Also create listing #2 for item 9 and cancel it (non-pending must stay untouched)
+        db.apply_market_event(
+            &MarketEvent::ListingCreated {
+                listing_id: 2,
+                seller: seller.clone(),
+                coll_id: coll.clone(),
+                item_id: 9,
+                price_base: "10000000000000000000".to_string(),
+            },
+            10,
+            "tx_list2",
+        )
+        .unwrap();
+        db.apply_market_event(
+            &MarketEvent::ListingCancelled { listing_id: 2 },
+            11,
+            "tx_cancel2",
+        )
+        .unwrap();
+
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("pending"));
+        assert_eq!(listing_status(&db, 2).as_deref(), Some("cancelled"));
+
+        // Transfer item 31 to a NON-escrow address -> listing #1 MUST stay pending
+        db.commit_block_range(
+            &[IndexedBlock {
+                height: 12,
+                block_id: "b12".to_string(),
+            }],
+            &[],
+            &[crate::native::NativeNftOp {
+                height: 12,
+                block_id: "b12".to_string(),
+                txid: "tx_non_escrow".to_string(),
+                tx_index: 0,
+                kind: crate::native::NativeNftKind::Transfer,
+                coll_id: coll.clone(),
+                item_id: 31,
+                from_addr: seller.clone(),
+                to_addr: other_hex.clone(),
+            }],
+            12,
+        )
+        .unwrap();
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("pending"));
+
+        // Transfer items 31, 8, and 9 to market escrow -> listing #1 & auction #1 activate; cancelled listing #2 stays cancelled
+        db.commit_block_range(
+            &[IndexedBlock {
+                height: 13,
+                block_id: "b13".to_string(),
+            }],
+            &[],
+            &[
+                crate::native::NativeNftOp {
+                    height: 13,
+                    block_id: "b13".to_string(),
+                    txid: "tx_dep31".to_string(),
+                    tx_index: 0,
+                    kind: crate::native::NativeNftKind::Transfer,
+                    coll_id: coll.clone(),
+                    item_id: 31,
+                    from_addr: other_hex.clone(),
+                    to_addr: market_hex.to_string(),
+                },
+                crate::native::NativeNftOp {
+                    height: 13,
+                    block_id: "b13".to_string(),
+                    txid: "tx_dep8".to_string(),
+                    tx_index: 1,
+                    kind: crate::native::NativeNftKind::Transfer,
+                    coll_id: coll.clone(),
+                    item_id: 8,
+                    from_addr: seller.clone(),
+                    to_addr: market_hex.to_string(),
+                },
+                crate::native::NativeNftOp {
+                    height: 13,
+                    block_id: "b13".to_string(),
+                    txid: "tx_dep9".to_string(),
+                    tx_index: 2,
+                    kind: crate::native::NativeNftKind::Transfer,
+                    coll_id: coll.clone(),
+                    item_id: 9,
+                    from_addr: seller.clone(),
+                    to_addr: market_hex.to_string(),
+                },
+            ],
+            13,
+        )
+        .unwrap();
+
+        assert_eq!(listing_status(&db, 1).as_deref(), Some("active"));
+        assert_eq!(listing_status(&db, 2).as_deref(), Some("cancelled"));
+        let auc_status: String = db
+            .conn
+            .query_row("SELECT status FROM auctions WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auc_status, "active");
+
+        // Index schema remains 2 (no rebuild required)
+        assert_eq!(db.get_meta("index_schema").as_deref(), Some("2"));
     }
 }

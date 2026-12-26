@@ -120,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let db = Db::open(&db_path)?;
+    let mut db = Db::open(&db_path)?;
     if demo {
         db.seed_demo_data()?;
         if mint_contract.is_empty() {
@@ -132,6 +132,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if offers_contract.is_empty() {
             offers_contract = "rbbc1qblazarbazaaroffersdemo000000000000".to_string();
         }
+    }
+    if !market_contract.is_empty() {
+        db.set_market_contract(&market_contract);
     }
     let shared_db = Arc::new(Mutex::new(db));
 

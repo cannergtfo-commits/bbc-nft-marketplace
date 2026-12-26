@@ -372,6 +372,10 @@ pub async fn sync_once_with<S: ChainSource + Send>(
     if market_contract.is_empty() && mint_contract.is_empty() && offers_contract.is_empty() {
         return Ok(cur_height);
     }
+    if !market_contract.is_empty() {
+        let mut g = db.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        g.set_market_contract(market_contract);
+    }
 
     if rebuild {
         warn!(
