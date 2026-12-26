@@ -959,6 +959,9 @@ function buildExtensionTx(encoded) {
           itemId,
           to,
           amount,
+          // Moving an NFT into a new holder slot allocates refundable storage;
+          // with the extension default of "0" simulation fails with storage_deposit_limit.
+          maxStorageDeposit: EXT_MAX_STORAGE_DEPOSIT_BASE,
         },
       };
     }
@@ -1032,7 +1035,8 @@ function extensionTxPanelHtml(encoded, opts = {}) {
         '<div class="kv-row"><span>Collection ID</span><span class="mono">' + esc(shortHex(tx.collId)) + "</span></div>" +
         '<div class="kv-row"><span>Item ID</span><span class="mono">#' + esc(tx.itemId) + "</span></div>" +
         '<div class="kv-row"><span>Escrow Recipient</span><span class="mono">' + esc(tx.to) + "</span></div>" +
-        '<div class="kv-row"><span>Amount</span><span class="mono">' + esc(tx.amount) + "</span></div>"
+        '<div class="kv-row"><span>Amount</span><span class="mono">' + esc(tx.amount) + "</span></div>" +
+        '<div class="kv-row"><span>Max storage deposit</span><span>' + esc(baseToBbcText(tx.maxStorageDeposit)) + " BBC (cap, refundable)</span></div>"
       : '<div class="kv-row"><span>Contract</span><span class="mono">' + esc(tx.contract) + "</span></div>" +
         '<div class="kv-row"><span>Entry</span><span class="mono">' + esc(tx.entry) + "</span></div>" +
         '<div class="kv-row"><span>Value</span><span>' + esc(baseToBbcText(tx.valueBase)) + " BBC</span></div>" +
