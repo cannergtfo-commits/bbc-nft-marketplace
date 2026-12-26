@@ -4,6 +4,7 @@ use crate::codec::{CollectionOfferEvent, MarketEvent, MintEvent, ONE_BBC, format
 use crate::ipfs::media_proxy_url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -201,6 +202,42 @@ pub struct CollectionDetailDto {
     pub items: Vec<ItemDto>,
     pub collection_offers: Vec<CollectionOfferDto>,
     pub best_collection_offer: Option<CollectionOfferDto>,
+    pub items_total: i64,
+    pub items_limit: i64,
+    pub items_offset: i64,
+    pub items_sort: String,
+}
+
+/// Sort modes for items returned by `GET /api/v1/collections/{id}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CollectionItemSort {
+    /// Listed NFTs first, lowest listing price to highest, then unlisted in item-id order.
+    #[default]
+    PriceAsc,
+    /// Existing collection order: `length(item_id)`, then `item_id`.
+    Id,
+    /// Listed NFTs first, highest listing price to lowest, then unlisted in item-id order.
+    PriceDesc,
+}
+
+impl CollectionItemSort {
+    /// Parse a client `sort` query value. Empty / omitted values use the default listed-price order.
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).unwrap_or("") {
+            "" | "price_asc" | "listed_asc" | "listed" => Some(Self::PriceAsc),
+            "id" | "item_id" | "token_id" => Some(Self::Id),
+            "price_desc" => Some(Self::PriceDesc),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PriceAsc => "price_asc",
+            Self::Id => "id",
+            Self::PriceDesc => "price_desc",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -312,6 +349,55 @@ pub const MAX_LIST_LIMIT: i64 = 500;
 /// Clamp an optional client `limit` to `1..=MAX_LIST_LIMIT` (default 100).
 pub fn clamp_list_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT)
+}
+
+/// Collection item pages default to the previous hard cap so the web UI still receives a full window.
+pub fn clamp_collection_items_limit(limit: Option<i64>) -> i64 {
+    limit.unwrap_or(MAX_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT)
+}
+
+/// Negative offsets are treated as the start of the collection.
+pub fn clamp_collection_items_offset(offset: Option<i64>) -> i64 {
+    offset.unwrap_or(0).max(0)
+}
+
+fn compare_item_id_keys(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn compare_listed_price(
+    a_price: Option<u128>,
+    b_price: Option<u128>,
+    descending: bool,
+) -> Ordering {
+    match (a_price, b_price) {
+        (Some(pa), Some(pb)) => {
+            if descending {
+                pb.cmp(&pa)
+            } else {
+                pa.cmp(&pb)
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare_collection_item_rows(
+    sort: CollectionItemSort,
+    a_id: &str,
+    a_price: Option<u128>,
+    b_id: &str,
+    b_price: Option<u128>,
+) -> Ordering {
+    match sort {
+        CollectionItemSort::Id => compare_item_id_keys(a_id, b_id),
+        CollectionItemSort::PriceAsc => compare_listed_price(a_price, b_price, false)
+            .then_with(|| compare_item_id_keys(a_id, b_id)),
+        CollectionItemSort::PriceDesc => compare_listed_price(a_price, b_price, true)
+            .then_with(|| compare_item_id_keys(a_id, b_id)),
+    }
 }
 
 /// `item_id` is stored as a decimal TEXT string so the full `u64` range is lossless (L-6).
@@ -1949,9 +2035,20 @@ impl Db {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn get_collection(
         &self,
         coll_id: &str,
+    ) -> Result<Option<CollectionDetailDto>, rusqlite::Error> {
+        self.get_collection_items(coll_id, CollectionItemSort::PriceAsc, MAX_LIST_LIMIT, 0)
+    }
+
+    pub fn get_collection_items(
+        &self,
+        coll_id: &str,
+        sort: CollectionItemSort,
+        limit: i64,
+        offset: i64,
     ) -> Result<Option<CollectionDetailDto>, rusqlite::Error> {
         // N-4: look the collection up by primary key instead of scanning the first 500 rows.
         let row: Option<CollectionRow> = self
@@ -2008,7 +2105,10 @@ impl Db {
             volume_bbc,
             sales_count,
         };
-        let items = self.list_items_for_collection(coll_id)?;
+        let items_limit = clamp_collection_items_limit(Some(limit));
+        let items_offset = clamp_collection_items_offset(Some(offset));
+        let (items, items_total) =
+            self.list_items_for_collection(coll_id, sort, items_limit, items_offset)?;
         let collection_offers = self.list_collection_offers(Some(coll_id), None, MAX_LIST_LIMIT)?;
         let best_collection_offer = collection_offers.first().cloned();
         Ok(Some(CollectionDetailDto {
@@ -2016,6 +2116,10 @@ impl Db {
             items,
             collection_offers,
             best_collection_offer,
+            items_total,
+            items_limit,
+            items_offset,
+            items_sort: sort.as_str().to_string(),
         }))
     }
 
@@ -2067,18 +2171,29 @@ impl Db {
         })
     }
 
-    fn list_items_for_collection(&self, coll_id: &str) -> Result<Vec<ItemDto>, rusqlite::Error> {
+    fn list_items_for_collection(
+        &self,
+        coll_id: &str,
+        sort: CollectionItemSort,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<ItemDto>, i64), rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
+            "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, ''),
+                    (SELECT l.price_base FROM listings l
+                     WHERE l.coll_id = i.coll_id AND l.item_id = i.item_id AND l.status IN ('pending', 'active')
+                     ORDER BY l.id DESC LIMIT 1)
              FROM items i LEFT JOIN collections c ON c.id = i.coll_id
-             WHERE i.coll_id = ?1 ORDER BY length(i.item_id) ASC, i.item_id ASC LIMIT ?2",
+             WHERE i.coll_id = ?1",
         )?;
-        let rows: Vec<_> = stmt
-            .query_map(params![coll_id, MAX_LIST_LIMIT], |r| {
+        let mut rows: Vec<_> = stmt
+            .query_map(params![coll_id], |r| {
+                let item_id_key: String = r.get(2)?;
+                let listing_price: Option<String> = r.get(15)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    parse_item_key(&r.get::<_, String>(2)?),
+                    item_id_key,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
@@ -2091,14 +2206,23 @@ impl Db {
                     u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
                     r.get::<_, String>(13)?,
                     r.get::<_, String>(14)?,
+                    listing_price,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::with_capacity(rows.len());
+        let items_total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        rows.sort_by(|a, b| {
+            let a_price = a.15.as_deref().map(parse_base_or_zero);
+            let b_price = b.15.as_deref().map(parse_base_or_zero);
+            compare_collection_item_rows(sort, &a.2, a_price, &b.2, b_price)
+        });
+        let start = usize::try_from(offset.max(0)).unwrap_or(0);
+        let take = usize::try_from(limit.max(0)).unwrap_or(0);
+        let mut out = Vec::new();
         for (
             cid,
             cname,
-            iid,
+            item_id_key,
             name,
             owner,
             creator,
@@ -2111,14 +2235,28 @@ impl Db {
             mh,
             muri,
             iuri,
-        ) in rows
+            _listing_price,
+        ) in rows.into_iter().skip(start).take(take)
         {
             out.push(self.build_item_dto(
-                cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed, mh,
-                muri, iuri,
+                cid,
+                cname,
+                parse_item_key(&item_id_key),
+                name,
+                owner,
+                creator,
+                supply,
+                mhash,
+                frozen,
+                roy,
+                tjson,
+                seed,
+                mh,
+                muri,
+                iuri,
             )?);
         }
-        Ok(out)
+        Ok((out, items_total))
     }
 
     pub fn get_item(
@@ -4422,5 +4560,245 @@ mod tests {
 
         let blank = db.get_profile("", None).ok();
         assert!(blank.as_ref().is_some_and(|p| p.owned_items.is_empty()));
+    }
+
+    fn item_ids(detail: &CollectionDetailDto) -> Vec<u64> {
+        detail.items.iter().map(|it| it.item_id).collect()
+    }
+
+    fn bbc_amount(whole: u128) -> String {
+        whole.saturating_mul(ONE_BBC).to_string()
+    }
+
+    fn half_bbc() -> String {
+        (ONE_BBC / 2).to_string()
+    }
+
+    fn seed_listed_item(db: &Db, coll: &str, listing_id: u64, item_id: u64, price_base: &str) {
+        let seller = hex::encode([0xa1; 32]);
+        assert!(db.insert_test_item(coll, item_id, &seller).is_ok());
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::ListingCreated {
+                    listing_id,
+                    seller,
+                    coll_id: coll.to_string(),
+                    item_id,
+                    price_base: price_base.to_string(),
+                },
+                10,
+                "list",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.apply_market_event(&MarketEvent::ListingActivated { listing_id }, 11, "act")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn collection_default_sort_lists_lowest_price_first_then_unlisted() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let owner = hex::encode([0xa1; 32]);
+        for id in [1u64, 3, 5] {
+            assert!(db.insert_test_item(&c, id, &owner).is_ok());
+        }
+        seed_listed_item(&db, &c, 1, 4, &bbc_amount(10));
+        seed_listed_item(&db, &c, 2, 2, &bbc_amount(2));
+        seed_listed_item(&db, &c, 3, 6, &half_bbc());
+        let detail = db.get_collection(&c).ok().flatten();
+        assert_eq!(
+            detail.as_ref().map(item_ids),
+            Some(vec![6, 2, 4, 1, 3, 5]),
+            "listed cheapest-first, then unlisted in item-id order"
+        );
+        assert_eq!(
+            detail.as_ref().map(|d| d.items_sort.as_str()),
+            Some("price_asc")
+        );
+        assert_eq!(detail.as_ref().map(|d| d.items_total), Some(6));
+    }
+
+    #[test]
+    fn collection_price_sort_compares_base_units_numerically() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        seed_listed_item(&db, &c, 1, 1, &bbc_amount(100));
+        seed_listed_item(&db, &c, 2, 2, &bbc_amount(2));
+        seed_listed_item(&db, &c, 3, 3, &bbc_amount(10));
+        seed_listed_item(&db, &c, 4, 4, &half_bbc());
+        // Lexicographic order of these decimal strings is 10, 100, 2, 0.5 — numeric order is required.
+        let prices: Vec<String> = db
+            .get_collection(&c)
+            .ok()
+            .flatten()
+            .map(|d| {
+                d.items
+                    .iter()
+                    .filter_map(|it| it.listing.as_ref().map(|l| l.price_bbc.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(prices, vec!["0.5", "2", "10", "100"]);
+        let ids = db
+            .get_collection(&c)
+            .ok()
+            .flatten()
+            .map(|d| item_ids(&d))
+            .unwrap_or_default();
+        assert_eq!(ids, vec![4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn collection_pagination_crosses_listed_to_unlisted_boundary() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let owner = hex::encode([0xa1; 32]);
+        for id in [1u64, 3, 5] {
+            assert!(db.insert_test_item(&c, id, &owner).is_ok());
+        }
+        seed_listed_item(&db, &c, 1, 4, &bbc_amount(10));
+        seed_listed_item(&db, &c, 2, 2, &bbc_amount(2));
+        seed_listed_item(&db, &c, 3, 6, &half_bbc());
+
+        let page1 = db
+            .get_collection_items(&c, CollectionItemSort::PriceAsc, 2, 0)
+            .ok()
+            .flatten();
+        assert_eq!(page1.as_ref().map(item_ids), Some(vec![6, 2]));
+        assert_eq!(page1.as_ref().map(|d| d.items_total), Some(6));
+        assert_eq!(page1.as_ref().map(|d| d.items_limit), Some(2));
+        assert_eq!(page1.as_ref().map(|d| d.items_offset), Some(0));
+
+        let page2 = db
+            .get_collection_items(&c, CollectionItemSort::PriceAsc, 2, 2)
+            .ok()
+            .flatten();
+        assert_eq!(
+            page2.as_ref().map(item_ids),
+            Some(vec![4, 1]),
+            "page 2 starts with the last listed NFT and continues into unlisted items"
+        );
+
+        let page3 = db
+            .get_collection_items(&c, CollectionItemSort::PriceAsc, 2, 4)
+            .ok()
+            .flatten();
+        assert_eq!(page3.as_ref().map(item_ids), Some(vec![3, 5]));
+    }
+
+    #[test]
+    fn collection_explicit_sort_modes_and_price_ties() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let owner = hex::encode([0xa1; 32]);
+        assert!(db.insert_test_item(&c, 2, &owner).is_ok());
+        seed_listed_item(&db, &c, 1, 3, &bbc_amount(5));
+        seed_listed_item(&db, &c, 2, 1, &bbc_amount(5));
+        seed_listed_item(&db, &c, 3, 4, &bbc_amount(9));
+
+        let tied = db
+            .get_collection_items(&c, CollectionItemSort::PriceAsc, 10, 0)
+            .ok()
+            .flatten();
+        assert_eq!(
+            tied.as_ref().map(item_ids),
+            Some(vec![1, 3, 4, 2]),
+            "equal listing prices keep item-id order"
+        );
+
+        let by_id = db
+            .get_collection_items(&c, CollectionItemSort::Id, 10, 0)
+            .ok()
+            .flatten();
+        assert_eq!(by_id.as_ref().map(item_ids), Some(vec![1, 2, 3, 4]));
+        assert_eq!(by_id.as_ref().map(|d| d.items_sort.as_str()), Some("id"));
+
+        let desc = db
+            .get_collection_items(&c, CollectionItemSort::PriceDesc, 10, 0)
+            .ok()
+            .flatten();
+        assert_eq!(desc.as_ref().map(item_ids), Some(vec![4, 1, 3, 2]));
+        assert_eq!(
+            desc.as_ref().map(|d| d.items_sort.as_str()),
+            Some("price_desc")
+        );
+    }
+
+    #[test]
+    fn collection_sort_treats_pending_listings_as_listed_and_auctions_as_unlisted() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let owner = hex::encode([0xa1; 32]);
+        assert!(db.insert_test_item(&c, 2, &owner).is_ok());
+        assert!(db.insert_test_item(&c, 3, &owner).is_ok());
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::ListingCreated {
+                    listing_id: 1,
+                    seller: owner.clone(),
+                    coll_id: c.clone(),
+                    item_id: 3,
+                    price_base: bbc_amount(2),
+                },
+                10,
+                "pending",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.apply_market_event(&mk_auction(&c, 1, 1), 11, "auction")
+                .is_ok()
+        );
+        let ids = db
+            .get_collection(&c)
+            .ok()
+            .flatten()
+            .map(|d| item_ids(&d))
+            .unwrap_or_default();
+        assert_eq!(
+            ids,
+            vec![3, 1, 2],
+            "pending listing is featured first; auction-only and unlisted keep item-id order"
+        );
+    }
+
+    #[test]
+    fn collection_item_sort_query_parsing() {
+        assert_eq!(
+            CollectionItemSort::parse(None),
+            Some(CollectionItemSort::PriceAsc)
+        );
+        assert_eq!(
+            CollectionItemSort::parse(Some("")),
+            Some(CollectionItemSort::PriceAsc)
+        );
+        assert_eq!(
+            CollectionItemSort::parse(Some("price_asc")),
+            Some(CollectionItemSort::PriceAsc)
+        );
+        assert_eq!(
+            CollectionItemSort::parse(Some("id")),
+            Some(CollectionItemSort::Id)
+        );
+        assert_eq!(
+            CollectionItemSort::parse(Some("price_desc")),
+            Some(CollectionItemSort::PriceDesc)
+        );
+        assert_eq!(CollectionItemSort::parse(Some("nope")), None);
+        assert_eq!(clamp_collection_items_limit(None), MAX_LIST_LIMIT);
+        assert_eq!(clamp_collection_items_offset(Some(-3)), 0);
     }
 }
