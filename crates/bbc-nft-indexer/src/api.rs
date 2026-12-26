@@ -75,30 +75,28 @@ pub struct ProfileQuery {
 }
 
 /// BBC bech32m (`bbc1` / `tbbc1` / `rbbc1`) or a 64-char hex identity used by the indexer.
+/// Returns the canonical lowercase 64-char hex identity used in SQLite.
 pub fn normalize_profile_address(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
+    crate::addr::normalize_identity(raw).map(|a| a.hex)
+}
+
+fn display_identity(hex_id: &str, hrp: &str) -> String {
+    if hex_id.is_empty() {
+        return String::new();
     }
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(trimmed.to_ascii_lowercase());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("tbbc1")
-        .or_else(|| lower.strip_prefix("rbbc1"))
-        .or_else(|| lower.strip_prefix("bbc1"));
-    let Some(rest) = rest else {
-        return Err("malformed address".to_string());
-    };
-    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    if rest.len() < 6 || rest.len() > 90 {
-        return Err("malformed address".to_string());
-    }
-    if !rest.bytes().all(|b| CHARSET.contains(&b)) {
-        return Err("malformed address".to_string());
-    }
-    Ok(lower)
+    crate::addr::encode_bech32m(hrp, hex_id).unwrap_or_else(|| hex_id.to_string())
+}
+
+fn decorate_profile(mut p: crate::db::ProfileDto, hrp: &str) -> crate::db::ProfileDto {
+    p.address_hex = p.address.clone();
+    p.address = display_identity(&p.address_hex, hrp);
+    p
+}
+
+fn decorate_account(mut a: crate::db::AccountDto, hrp: &str) -> crate::db::AccountDto {
+    a.address_hex = a.address.clone();
+    a.address = display_identity(&a.address_hex, hrp);
+    a
 }
 
 #[derive(Serialize)]
@@ -540,9 +538,16 @@ async fn list_collection_offers(
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
     };
+    let buyer = match q.buyer.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match normalize_profile_address(raw) {
+            Ok(a) => Some(a),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        _ => None,
+    };
     match db.list_collection_offers(
         q.collection.as_deref(),
-        q.buyer.as_deref(),
+        buyer.as_deref(),
         clamp_list_limit(q.limit),
     ) {
         Ok(v) => Json(v).into_response(),
@@ -575,11 +580,15 @@ async fn list_activity(State(st): State<AppState>, Query(q): Query<ListQuery>) -
 }
 
 async fn get_account(State(st): State<AppState>, Path(addr): Path<String>) -> Response {
+    let parsed = match crate::addr::normalize_identity(&addr) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
     };
-    match db.get_account(&addr) {
-        Ok(a) => Json(a).into_response(),
+    match db.get_account(&parsed.hex) {
+        Ok(a) => Json(decorate_account(a, &parsed.hrp)).into_response(),
         Err(e) => db_err_resp("api", e),
     }
 }
@@ -593,11 +602,11 @@ async fn get_profile(
     Path(address): Path<String>,
     Query(q): Query<ProfileQuery>,
 ) -> Response {
-    let addr = match normalize_profile_address(&address) {
+    let parsed = match crate::addr::normalize_identity(&address) {
         Ok(a) => a,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
-    if addr.is_empty() {
+    if parsed.hex.is_empty() {
         return Json(crate::db::ProfileDto::empty("")).into_response();
     }
     let coll = q
@@ -608,8 +617,8 @@ async fn get_profile(
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
     };
-    match db.get_profile(&addr, coll) {
-        Ok(p) => Json(p).into_response(),
+    match db.get_profile(&parsed.hex, coll) {
+        Ok(p) => Json(decorate_profile(p, &parsed.hrp)).into_response(),
         Err(e) => db_err_resp("api", e),
     }
 }
@@ -1929,7 +1938,15 @@ mod tests {
         if let Ok(r) = profile {
             assert_eq!(r.status(), 200);
             let body: serde_json::Value = r.json().await.unwrap_or_default();
-            assert_eq!(body.get("address").and_then(|v| v.as_str()), Some(alice));
+            assert_eq!(
+                body.get("address_hex").and_then(|v| v.as_str()),
+                Some(alice)
+            );
+            assert!(
+                body.get("address")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a.starts_with("bbc1") || a == alice)
+            );
             let owned = body
                 .get("owned_items")
                 .and_then(|v| v.as_array())
@@ -2054,17 +2071,16 @@ mod tests {
             .send()
             .await;
         if let Ok(r) = unknown_bech32 {
-            assert_eq!(r.status(), 200);
-            let body: serde_json::Value = r.json().await.unwrap_or_default();
-            assert_eq!(
-                body.get("owned_items")
-                    .and_then(|v| v.as_array())
-                    .map(Vec::len),
-                Some(0)
-            );
+            assert_eq!(r.status(), 400);
         }
 
-        for bad in ["not-an-address", "bbc1", "0x1234", "bbc1q!!!"] {
+        for bad in [
+            "not-an-address",
+            "bbc1",
+            "0x1234",
+            "bbc1q!!!",
+            "bbc1q7zrh2dv9k6a7y5fqd8ygg7c327epz7s4wmc46suegwel7h0zr9vq0pafll",
+        ] {
             let resp = client
                 .get(format!("{base}/api/v1/profile/{bad}"))
                 .send()
@@ -2088,7 +2104,15 @@ mod tests {
             .as_deref(),
             Some("b100000000000000000000000000000000000000000000000000000000000001")
         );
-        assert!(normalize_profile_address("bbc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_ok());
+        assert_eq!(
+            normalize_profile_address(
+                "bbc1qrcgwaf4skmthcj3yp5u3prmz9tmyyt6z4m0zh2rn9pm8l6augv4suhrq46"
+            )
+            .ok()
+            .as_deref(),
+            Some("f087753585b6bbe2512069c8847b1157b2117a1576f15d439943b3ff5de21958")
+        );
+        assert!(normalize_profile_address("bbc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_err());
         assert!(normalize_profile_address("not-an-address").is_err());
         assert!(normalize_profile_address("bbc1").is_err());
     }
@@ -2111,5 +2135,114 @@ mod tests {
             normalize_explorer_base_url("http://127.0.0.1:8080"),
             "http://127.0.0.1:8080"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_and_account_accept_bech32m_and_hex_equally() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        let minter_hex = "f087753585b6bbe2512069c8847b1157b2117a1576f15d439943b3ff5de21958";
+        let minter_bech32 = "bbc1qrcgwaf4skmthcj3yp5u3prmz9tmyyt6z4m0zh2rn9pm8l6augv4suhrq46";
+        let coll = "1aa54c873079ad8771293c30d86fa745cca49a054bc121f0bf085603660f4cfd";
+        assert!(
+            db.insert_test_item(coll, 324, minter_hex).is_ok(),
+            "seed transferred-from owner"
+        );
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "mainnet".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: String::new(),
+            offers_contract: String::new(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let hex_profile = client
+            .get(format!("{base}/api/v1/profile/{minter_hex}"))
+            .send()
+            .await;
+        let bech_profile = client
+            .get(format!("{base}/api/v1/profile/{minter_bech32}"))
+            .send()
+            .await;
+        let bech_account = client
+            .get(format!("{base}/api/v1/account/{minter_bech32}"))
+            .send()
+            .await;
+        assert!(hex_profile.is_ok() && bech_profile.is_ok() && bech_account.is_ok());
+        let Ok(hex_resp) = hex_profile else {
+            server.abort();
+            return;
+        };
+        let Ok(bech_resp) = bech_profile else {
+            server.abort();
+            return;
+        };
+        let Ok(acct_resp) = bech_account else {
+            server.abort();
+            return;
+        };
+        assert_eq!(hex_resp.status(), 200);
+        assert_eq!(bech_resp.status(), 200);
+        assert_eq!(acct_resp.status(), 200);
+        let hex_body: serde_json::Value = hex_resp.json().await.unwrap_or_default();
+        let bech_body: serde_json::Value = bech_resp.json().await.unwrap_or_default();
+        let acct_body: serde_json::Value = acct_resp.json().await.unwrap_or_default();
+
+        assert_eq!(
+            hex_body.get("address_hex").and_then(|v| v.as_str()),
+            Some(minter_hex)
+        );
+        assert_eq!(
+            bech_body.get("address_hex").and_then(|v| v.as_str()),
+            Some(minter_hex)
+        );
+        assert_eq!(
+            bech_body.get("address").and_then(|v| v.as_str()),
+            Some(minter_bech32)
+        );
+        assert_eq!(
+            hex_body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            bech_body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            hex_body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+        );
+        assert_eq!(
+            acct_body
+                .get("owned_items")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            acct_body.get("address_hex").and_then(|v| v.as_str()),
+            Some(minter_hex)
+        );
+        server.abort();
     }
 }

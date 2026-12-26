@@ -19,7 +19,8 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
 3. **`crates/bbc-nft-indexer` (Rust + Axum + SQLite + Embedded Web UI)**
    - Throttled BBC JSON-RPC indexer (`>= 125 ms` between RPC calls), reorg-safe sync that stores `(height, block_id)` and raw logs, detects PoW forks by block hash, and rebuilds projections by replaying surviving raw events, tracks `recommended_confirmations = 120`.
    - Bot/agent-friendly JSON API (`/api/v1/*`) plus unsigned transaction encoders (`/api/v1/tx/encode/*`) for Blazar Wallet, `bbc-sdk`, and autonomous agents.
-   - `GET /api/v1/profile/{address}` returns a wallet profile: owned NFTs (optional `?collection=` filter), active listings, individual and collection offers made/received, summary counters, and pending withdrawable BBC. Malformed addresses return HTTP 400; unknown or empty addresses return HTTP 200 with empty arrays.
+   - `GET /api/v1/profile/{address}` returns a wallet profile: owned NFTs (optional `?collection=` filter), active listings, individual and collection offers made/received, summary counters, and pending withdrawable BBC. `{address}` may be a `bbc1` / `tbbc1` / `rbbc1` bech32m address or a 64-char hex identity; the indexer decodes bech32m to the canonical hex used in SQLite. Responses include both `address` (bech32m for a 32-byte identity) and `address_hex`. Malformed addresses return HTTP 400; unknown or empty addresses return HTTP 200 with empty arrays.
+   - Native Module-2 `NFT_TRANSFER` (and top-level `MINT_TO` / `BURN`) transactions are indexed from `bbc_getTransaction` / `bbc_getReceipt`. `bbc_getLogs` only returns contract events, so wallet-to-wallet transfers would otherwise leave a stale owner. **Upgrading a live indexer database requires a re-index from genesis** (schema marker `index_schema=2`); the sync loop rebuilds automatically when that marker is missing.
    - Embedded OpenSea-style web UI (`web/`) with CSP headers and strict escaping of all chain-sourced text. Profile lives at `#/profile` (connected wallet) and `#/profile/<address>` (bookmarkable).
 
 ## Build & Verify
@@ -65,6 +66,7 @@ cargo run --offline -p bbc-nft-indexer -- --contract bbc1q... --mint-contract bb
 - `--explorer-url` / `BBC_EXPLORER_URL` defaults to `https://explorer.blazarforce.net`. `/api/v1/mint/status` exposes `explorer_base_url` so the mint page can link `https://explorer.blazarforce.net/#/tx/<txid>`. The explorer is a hash-routed SPA, and transaction pages live at `/#/tx/<txid>`.
 - Listings and auctions are `pending` from `ListingCreated` / `AuctionCreated` until the NFT is deposited (`ListingActivated` / `AuctionActivated`, or a bid); both states are returned by `/api/v1/listings` and `/api/v1/auctions`.
 - Databases created by earlier pre-release builds should be deleted before upgrading; the schema adds columns that `CREATE TABLE IF NOT EXISTS` will not migrate (the `placeholder` columns are added automatically).
+- After this Profile/transfer fix, keep the existing SQLite file: on startup the indexer detects the missing `index_schema=2` marker and re-indexes from genesis so historical `NFT_TRANSFER` ownership is applied. A full re-index is required on rollout.
 
 ## Live Mainnet Deployment
 

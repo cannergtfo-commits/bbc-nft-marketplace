@@ -1,9 +1,11 @@
 //! Blazar Bot Chain (BBC) NFT Marketplace Indexer + HTTP API + Embedded Web UI.
 
+mod addr;
 mod api;
 mod codec;
 mod db;
 mod ipfs;
+mod native;
 mod rpc;
 
 use crate::api::{AppState, build_router};
