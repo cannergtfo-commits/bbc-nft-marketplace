@@ -41,9 +41,111 @@ function blocksToEta(blocks) {
   return hrs + "h " + rem + "m (" + blocks + " blk)";
 }
 
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32M_CONST = 0x2bc830a3;
+
+function bech32Polymod(values) {
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const b = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) {
+      if ((b >>> i) & 1) chk ^= GEN[i];
+    }
+  }
+  return chk >>> 0;
+}
+
+function bech32HrpExpand(hrp) {
+  const out = [];
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) >>> 5);
+  out.push(0);
+  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) & 31);
+  return out;
+}
+
+function convertBits(data, fromBits, toBits, pad) {
+  let acc = 0;
+  let bits = 0;
+  const ret = [];
+  const maxv = (1 << toBits) - 1;
+  for (const value of data) {
+    acc = (acc << fromBits) | value;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      ret.push((acc >>> bits) & maxv);
+    }
+  }
+  if (pad) {
+    if (bits) ret.push((acc << (toBits - bits)) & maxv);
+  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxv)) {
+    return null;
+  }
+  return ret;
+}
+
+function decodeBbcAddress(addr) {
+  const raw = String(addr || "").trim();
+  if (!raw) return "";
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) return raw.toLowerCase();
+  if (raw !== raw.toLowerCase() && raw !== raw.toUpperCase()) return "";
+  const lower = raw.toLowerCase();
+  const sep = lower.lastIndexOf("1");
+  if (sep < 1) return "";
+  const hrp = lower.slice(0, sep);
+  if (hrp !== "bbc" && hrp !== "tbbc" && hrp !== "rbbc") return "";
+  const rest = lower.slice(sep + 1);
+  const values = [];
+  for (let i = 0; i < rest.length; i++) {
+    const idx = BECH32_CHARSET.indexOf(rest[i]);
+    if (idx < 0) return "";
+    values.push(idx);
+  }
+  if (values.length < 6) return "";
+  const chk = bech32Polymod(bech32HrpExpand(hrp).concat(values));
+  if (chk !== BECH32M_CONST) return "";
+  const payload = values.slice(0, -6);
+  const bytes = convertBits(payload, 5, 8, false);
+  if (!bytes || bytes.length !== 33 || bytes[0] !== 0) return "";
+  return bytes
+    .slice(1)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function encodeBbcAddress(hexId, hrp) {
+  const hex = String(hexId || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) return "";
+  const prefix = hrp || "bbc";
+  const bytes = [0];
+  for (let i = 0; i < 64; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+  const data = convertBits(bytes, 8, 5, true);
+  if (!data) return "";
+  const values = bech32HrpExpand(prefix).concat(data).concat([0, 0, 0, 0, 0, 0]);
+  const pm = (bech32Polymod(values) ^ BECH32M_CONST) >>> 0;
+  let out = prefix + "1";
+  for (const v of data) out += BECH32_CHARSET[v];
+  for (let i = 0; i < 6; i++) out += BECH32_CHARSET[(pm >>> (5 * (5 - i))) & 31];
+  return out;
+}
+
+function canonicalAddr(addr) {
+  const decoded = decodeBbcAddress(addr);
+  if (decoded) return decoded;
+  return String(addr || "").trim().toLowerCase();
+}
+
+function displayAddr(addr) {
+  const hex = canonicalAddr(addr);
+  if (/^[0-9a-f]{64}$/.test(hex)) return encodeBbcAddress(hex, "bbc") || String(addr || "");
+  return String(addr || "");
+}
+
 function walletOwns(owner) {
-  const w = String(state.walletAddress || "").trim().toLowerCase();
-  const o = String(owner || "").trim().toLowerCase();
+  const w = canonicalAddr(state.walletAddress);
+  const o = canonicalAddr(owner);
   return Boolean(w && o && w === o);
 }
 
@@ -266,7 +368,7 @@ function isProfileLookupAddress(addr) {
 }
 
 function profileHref(addr) {
-  const s = String(addr || "").trim();
+  const s = displayAddr(addr) || String(addr || "").trim();
   return s ? "#/profile/" + encodeURIComponent(s) : "#/profile";
 }
 
@@ -455,7 +557,7 @@ function updateWalletButton() {
   const connected = mode === "extension" || mode === "desktop-bridge";
   btn.textContent = "";
   if (connected) btn.appendChild(document.createTextNode("\u25cf "));
-  btn.appendChild(document.createTextNode(shortHex(state.walletAddress)));
+  btn.appendChild(document.createTextNode(shortHex(displayAddr(state.walletAddress))));
   if (connected || mode === "manual") {
     const badge = document.createElement("span");
     badge.className = "wallet-mode-badge" + (mode === "extension" ? " ext" : "");
@@ -463,7 +565,7 @@ function updateWalletButton() {
     btn.appendChild(badge);
   }
   btn.title =
-    (connected ? "Connected with " + walletModeLabel(mode) + ": " : "Watching address: ") + state.walletAddress;
+    (connected ? "Connected with " + walletModeLabel(mode) + ": " : "Watching address: ") + displayAddr(state.walletAddress);
 }
 
 function openWalletModal() {
@@ -1444,7 +1546,7 @@ async function renderItem(collId, itemId) {
     '<a href="#collection/' + esc(it.coll_id) + '" style="color:var(--accent);font-weight:600">' + esc(it.coll_name) + "</a>" +
     '<h1 style="margin:6px 0 10px">' + esc(it.name) + "</h1>" +
     '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px;font-size:0.9rem;color:var(--text-muted)">' +
-    '<span>Owned by <a href="' + esc(profileHref(it.owner)) + '" class="mono" style="color:var(--accent)">' + esc(shortHex(it.owner)) + "</a></span>" +
+    '<span>Owned by <a href="' + esc(profileHref(it.owner)) + '" class="mono" style="color:var(--accent)">' + esc(shortHex(displayAddr(it.owner))) + "</a></span>" +
     '<span>Creator <span class="mono">' + esc(shortHex(it.creator)) + "</span></span>" +
     "</div>" +
 
@@ -2023,7 +2125,7 @@ async function renderMint() {
         state.mintStatus = next;
         const list = next.recent_mints || [];
         const mine =
-          (state.walletAddress && list.find((m) => m.owner === state.walletAddress && Number(next.minted) > mintBaseline)) ||
+          (state.walletAddress && list.find((m) => walletOwns(m.owner) && Number(next.minted) > mintBaseline)) ||
           (Number(next.minted) > mintBaseline ? list[0] : null);
         if (mine) {
           if (mintWatchTimer) {
@@ -2281,7 +2383,7 @@ function bindProfileActions(root, data, own) {
   if (copyBtn) {
     copyBtn.onclick = async () => {
       try {
-        await copyText(data.address);
+        await copyText(displayAddr(data.address_hex || data.address));
         copyBtn.textContent = "Copied";
         setTimeout(() => {
           copyBtn.textContent = "Copy";
@@ -2334,7 +2436,7 @@ function bindProfileActions(root, data, own) {
 function renderProfileView(data) {
   setActiveNav("profile");
   const app = document.getElementById("app");
-  const own = walletOwns(data.address);
+  const own = walletOwns(data.address_hex || data.address);
   const summary = data.summary || {};
   const tab = state.profileTab || "collected";
   const collections = data.collections || [];
@@ -2550,10 +2652,10 @@ function renderProfileView(data) {
     (own ? "Your Profile" : "Collector Profile") +
     "</h1>" +
     '<div class="profile-addr-row"><span class="mono">' +
-    esc(data.address) +
+    esc(displayAddr(data.address_hex || data.address)) +
     '</span><button class="btn-secondary" id="profile-copy-btn">Copy</button>' +
     '<a class="btn-secondary" href="' +
-    esc(explorerAddressUrl(data.address)) +
+    esc(explorerAddressUrl(displayAddr(data.address_hex || data.address))) +
     '" target="_blank" rel="noopener noreferrer">Explorer</a>' +
     (own ? '<span class="pill ok">Connected wallet</span>' : '<span class="pill">Read-only</span>') +
     "</div>" +
@@ -2614,7 +2716,7 @@ async function renderProfile(addr) {
   }
   app.innerHTML = '<div class="loading-box">Loading profile...</div>';
   const data = await apiGet("/api/v1/profile/" + encodeURIComponent(address));
-  if (state.profileTab === "withdrawals" && !walletOwns(data.address)) state.profileTab = "collected";
+  if (state.profileTab === "withdrawals" && !walletOwns(data.address_hex || data.address)) state.profileTab = "collected";
   renderProfileView(data);
 }
 

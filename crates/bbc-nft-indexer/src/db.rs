@@ -215,6 +215,7 @@ pub struct ItemDetailDto {
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountDto {
     pub address: String,
+    pub address_hex: String,
     pub owned_items: Vec<ItemDto>,
     pub active_listings: Vec<ListingDto>,
     pub active_offers: Vec<OfferDto>,
@@ -261,6 +262,7 @@ pub struct ProfileSummaryDto {
 #[derive(Clone, Debug, Serialize)]
 pub struct ProfileDto {
     pub address: String,
+    pub address_hex: String,
     pub summary: ProfileSummaryDto,
     pub collections: Vec<ProfileCollectionDto>,
     pub owned_items: Vec<ProfileItemDto>,
@@ -279,6 +281,7 @@ impl ProfileDto {
     pub fn empty(addr: &str) -> Self {
         Self {
             address: addr.to_string(),
+            address_hex: addr.to_string(),
             summary: ProfileSummaryDto {
                 nfts_owned: 0,
                 collections_held: 0,
@@ -337,6 +340,27 @@ pub struct RawLog {
     pub log_index: u32,
     pub topic: [u8; 32],
     pub data: Vec<u8>,
+}
+
+enum ReplayStep {
+    Log {
+        txid: String,
+        topic: String,
+        data: String,
+    },
+    Native {
+        txid: String,
+        kind: String,
+        coll_id: String,
+        item_id: String,
+        from_addr: String,
+        to_addr: String,
+    },
+}
+
+enum ApplyNow<'a> {
+    Log(&'a RawLog),
+    Native(&'a crate::native::NativeNftOp),
 }
 
 fn sql_height(h: u64) -> i64 {
@@ -493,7 +517,20 @@ impl Db {
                 topic TEXT NOT NULL,
                 data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS raw_native_ops (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                height INTEGER NOT NULL,
+                block_id TEXT NOT NULL DEFAULT '',
+                txid TEXT NOT NULL DEFAULT '',
+                tx_index INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL,
+                coll_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                from_addr TEXT NOT NULL,
+                to_addr TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_raw_events_order ON raw_events(height, tx_index, log_index, seq);
+            CREATE INDEX IF NOT EXISTS idx_raw_native_ops_order ON raw_native_ops(height, tx_index, seq);
             CREATE INDEX IF NOT EXISTS idx_items_owner ON items(owner);
             CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status, coll_id);
             CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions(status, end_height);
@@ -610,6 +647,12 @@ impl Db {
         Ok(self.indexed_height() > 0 && self.highest_indexed_block()?.is_none())
     }
 
+    /// Schema 2 stores native Module-2 ownership changes. Older live databases never
+    /// ingested `NFT_TRANSFER`, so they must be rebuilt from genesis.
+    pub fn needs_native_rebuild(&self) -> Result<bool, rusqlite::Error> {
+        Ok(self.indexed_height() > 0 && self.get_meta("index_schema").as_deref() != Some("2"))
+    }
+
     /// Roll back everything above `ancestor` and deterministically rebuild the derived
     /// projections by replaying the surviving `raw_events` in chain order, all inside one
     /// SQLite transaction (H-2).
@@ -620,10 +663,12 @@ impl Db {
             Some(a) => {
                 let h = sql_height(a);
                 tx.execute("DELETE FROM raw_events WHERE height > ?1", params![h])?;
+                tx.execute("DELETE FROM raw_native_ops WHERE height > ?1", params![h])?;
                 tx.execute("DELETE FROM indexed_blocks WHERE height > ?1", params![h])?;
             }
             None => {
                 tx.execute("DELETE FROM raw_events", [])?;
+                tx.execute("DELETE FROM raw_native_ops", [])?;
                 tx.execute("DELETE FROM indexed_blocks", [])?;
             }
         }
@@ -660,26 +705,115 @@ impl Db {
             "UPDATE items SET owner = base_owner WHERE base_owner <> ''",
             [],
         )?;
-        let rows: Vec<(i64, String, String, String)> = {
+        let mut steps: Vec<(i64, i64, i64, i64, ReplayStep)> = Vec::new();
+        {
             let mut stmt = tx.prepare(
-                "SELECT height, txid, topic, data FROM raw_events
-                 ORDER BY height ASC, tx_index ASC, log_index ASC, seq ASC",
+                "SELECT height, tx_index, log_index, seq, txid, topic, data FROM raw_events",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for (height, txid, topic_hex, data_hex) in rows {
-            let topic = crate::codec::parse_hex32(&topic_hex).ok();
-            let data = hex::decode(&data_hex).ok();
-            if let (Some(topic), Some(data)) = (topic, data) {
-                let h = u64::try_from(height).unwrap_or(0);
-                if let Some(ev) = crate::codec::decode_market_event(&topic, &data) {
-                    Self::apply_market_event_on(tx, &ev, h, &txid)?;
-                } else if let Some(ev) = crate::codec::decode_mint_event(&topic, &data) {
-                    Self::apply_mint_event_on(tx, &ev, h, &txid)?;
-                } else if let Some(ev) = crate::codec::decode_collection_offer_event(&topic, &data)
-                {
-                    Self::apply_collection_offer_event_on(tx, &ev, h, &txid)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (height, tx_index, log_index, seq, txid, topic, data) = row?;
+                steps.push((
+                    height,
+                    tx_index,
+                    log_index,
+                    seq,
+                    ReplayStep::Log { txid, topic, data },
+                ));
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT height, tx_index, seq, txid, kind, coll_id, item_id, from_addr, to_addr
+                 FROM raw_native_ops",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (height, tx_index, seq, txid, kind, coll_id, item_id, from_addr, to_addr) =
+                    row?;
+                steps.push((
+                    height,
+                    tx_index,
+                    i64::from(u32::MAX),
+                    seq,
+                    ReplayStep::Native {
+                        txid,
+                        kind,
+                        coll_id,
+                        item_id,
+                        from_addr,
+                        to_addr,
+                    },
+                ));
+            }
+        }
+        steps.sort_by_key(|s| (s.0, s.1, s.2, s.3));
+        for (height, _, _, _, step) in steps {
+            let h = u64::try_from(height).unwrap_or(0);
+            match step {
+                ReplayStep::Log { txid, topic, data } => {
+                    let topic = crate::codec::parse_hex32(&topic).ok();
+                    let data = hex::decode(&data).ok();
+                    if let (Some(topic), Some(data)) = (topic, data) {
+                        if let Some(ev) = crate::codec::decode_market_event(&topic, &data) {
+                            Self::apply_market_event_on(tx, &ev, h, &txid)?;
+                        } else if let Some(ev) = crate::codec::decode_mint_event(&topic, &data) {
+                            Self::apply_mint_event_on(tx, &ev, h, &txid)?;
+                        } else if let Some(ev) =
+                            crate::codec::decode_collection_offer_event(&topic, &data)
+                        {
+                            Self::apply_collection_offer_event_on(tx, &ev, h, &txid)?;
+                        }
+                    }
+                }
+                ReplayStep::Native {
+                    txid,
+                    kind,
+                    coll_id,
+                    item_id,
+                    from_addr,
+                    to_addr,
+                } => {
+                    if let Some(kind) = crate::native::NativeNftKind::parse(&kind) {
+                        Self::apply_native_nft_op_on(
+                            tx,
+                            h,
+                            &txid,
+                            &crate::native::NativeNftOp {
+                                height: h,
+                                block_id: String::new(),
+                                txid: txid.clone(),
+                                tx_index: 0,
+                                kind,
+                                coll_id,
+                                item_id: parse_item_key(&item_id),
+                                from_addr,
+                                to_addr,
+                            },
+                        )?;
+                    }
                 }
             }
         }
@@ -692,6 +826,7 @@ impl Db {
         &self,
         blocks: &[IndexedBlock],
         logs: &[RawLog],
+        native_ops: &[crate::native::NativeNftOp],
         indexed_to: u64,
     ) -> Result<(), rusqlite::Error> {
         let tx = self.conn.unchecked_transaction()?;
@@ -716,19 +851,59 @@ impl Db {
                     hex::encode(&l.data)
                 ],
             )?;
-            if let Some(ev) = crate::codec::decode_market_event(&l.topic, &l.data) {
-                Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
-            } else if let Some(ev) = crate::codec::decode_mint_event(&l.topic, &l.data) {
-                Self::apply_mint_event_on(&tx, &ev, l.height, &l.txid)?;
-            } else if let Some(ev) = crate::codec::decode_collection_offer_event(&l.topic, &l.data)
-            {
-                Self::apply_collection_offer_event_on(&tx, &ev, l.height, &l.txid)?;
+        }
+        for op in native_ops {
+            tx.execute(
+                "INSERT INTO raw_native_ops(height, block_id, txid, tx_index, kind, coll_id, item_id, from_addr, to_addr)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    sql_height(op.height),
+                    op.block_id,
+                    op.txid,
+                    i64::from(op.tx_index),
+                    op.kind.as_str(),
+                    op.coll_id,
+                    item_key(op.item_id),
+                    op.from_addr,
+                    op.to_addr
+                ],
+            )?;
+        }
+        let mut ordered: Vec<(u64, u32, u32, ApplyNow<'_>)> = Vec::new();
+        for l in logs {
+            ordered.push((l.height, l.tx_index, l.log_index, ApplyNow::Log(l)));
+        }
+        for op in native_ops {
+            ordered.push((op.height, op.tx_index, u32::MAX, ApplyNow::Native(op)));
+        }
+        ordered.sort_by_key(|s| (s.0, s.1, s.2));
+        for (_, _, _, step) in ordered {
+            match step {
+                ApplyNow::Log(l) => {
+                    if let Some(ev) = crate::codec::decode_market_event(&l.topic, &l.data) {
+                        Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
+                    } else if let Some(ev) = crate::codec::decode_mint_event(&l.topic, &l.data) {
+                        Self::apply_mint_event_on(&tx, &ev, l.height, &l.txid)?;
+                    } else if let Some(ev) =
+                        crate::codec::decode_collection_offer_event(&l.topic, &l.data)
+                    {
+                        Self::apply_collection_offer_event_on(&tx, &ev, l.height, &l.txid)?;
+                    }
+                }
+                ApplyNow::Native(op) => {
+                    Self::apply_native_nft_op_on(&tx, op.height, &op.txid, op)?;
+                }
             }
         }
         tx.execute(
             "INSERT INTO sync_state(k, v) VALUES('indexed_height', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![indexed_to.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_state(k, v) VALUES('index_schema', '2')
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            [],
         )?;
         tx.commit()
     }
@@ -909,6 +1084,25 @@ impl Db {
                 )?;
             }
             MarketEvent::ListingCancelled { listing_id } => {
+                if let Some((coll_id, item_id, seller)) = conn
+                    .query_row(
+                        "SELECT coll_id, item_id, seller FROM listings WHERE id = ?1",
+                        params![i64::try_from(*listing_id).unwrap_or(0)],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![seller, coll_id, item_id],
+                    )?;
+                }
                 conn.execute(
                     "UPDATE listings SET status = 'cancelled' WHERE id = ?1",
                     params![i64::try_from(*listing_id).unwrap_or(0)],
@@ -1009,6 +1203,25 @@ impl Db {
                 )?;
             }
             MarketEvent::AuctionCancelled { auction_id } => {
+                if let Some((coll_id, item_id, seller)) = conn
+                    .query_row(
+                        "SELECT coll_id, item_id, seller FROM auctions WHERE id = ?1",
+                        params![i64::try_from(*auction_id).unwrap_or(0)],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![seller, coll_id, item_id],
+                    )?;
+                }
                 conn.execute(
                     "UPDATE auctions SET status = 'cancelled' WHERE id = ?1",
                     params![i64::try_from(*auction_id).unwrap_or(0)],
@@ -1150,7 +1363,37 @@ impl Db {
                 Self::credit_pending_on(conn, "market", seller, &proceeds.to_string())?;
                 Self::credit_pending_on(conn, "market", creator, royalty_base)?;
             }
-            MarketEvent::OfferIntentSet { .. } | MarketEvent::OfferIntentCancelled { .. } => {}
+            MarketEvent::OfferIntentSet { .. } => {}
+            MarketEvent::OfferIntentCancelled { coll_id, item_id } => {
+                if let Some(seller) = conn
+                    .query_row(
+                        "SELECT seller FROM listings WHERE coll_id = ?1 AND item_id = ?2
+                         UNION ALL
+                         SELECT seller FROM auctions WHERE coll_id = ?1 AND item_id = ?2
+                         LIMIT 1",
+                        params![coll_id, item_key(*item_id)],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![seller, coll_id, item_key(*item_id)],
+                    )?;
+                } else if let Some(owner) = conn
+                    .query_row(
+                        "SELECT base_owner FROM items WHERE coll_id = ?1 AND item_id = ?2 AND base_owner <> ''",
+                        params![coll_id, item_key(*item_id)],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![owner, coll_id, item_key(*item_id)],
+                    )?;
+                }
+            }
             MarketEvent::Withdrawn { addr, amount_base } => {
                 Self::debit_pending_on(conn, "market", addr, amount_base)?;
             }
@@ -1363,6 +1606,19 @@ impl Db {
                 )?;
             }
             CollectionOfferEvent::IntentCanceled { coll_id, item_id } => {
+                if let Some(seller) = conn
+                    .query_row(
+                        "SELECT seller FROM collection_offer_intents WHERE coll_id = ?1 AND item_id = ?2",
+                        params![coll_id, item_key(*item_id)],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    conn.execute(
+                        "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                        params![seller, coll_id, item_key(*item_id)],
+                    )?;
+                }
                 conn.execute(
                     "DELETE FROM collection_offer_intents WHERE coll_id = ?1 AND item_id = ?2",
                     params![coll_id, item_key(*item_id)],
@@ -1370,6 +1626,49 @@ impl Db {
             }
             CollectionOfferEvent::Withdraw { addr, amount_base } => {
                 Self::debit_pending_on(conn, "offers", addr, amount_base)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_native_nft_op_on(
+        conn: &Connection,
+        height: u64,
+        txid: &str,
+        op: &crate::native::NativeNftOp,
+    ) -> Result<(), rusqlite::Error> {
+        let h = sql_height(height);
+        let item_key_s = item_key(op.item_id);
+        match op.kind {
+            crate::native::NativeNftKind::Transfer => {
+                Self::ensure_item_on(conn, &op.coll_id, op.item_id, &op.to_addr, &op.from_addr, h)?;
+                conn.execute(
+                    "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                    params![op.to_addr, op.coll_id, item_key_s],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Transfer', ?1, ?2, ?3, ?4, '0', ?5, ?6)",
+                    params![op.coll_id, item_key_s, op.from_addr, op.to_addr, h, txid],
+                )?;
+            }
+            crate::native::NativeNftKind::MintTo => {
+                Self::ensure_item_on(conn, &op.coll_id, op.item_id, &op.to_addr, &op.to_addr, h)?;
+                conn.execute(
+                    "UPDATE items SET owner = ?1 WHERE coll_id = ?2 AND item_id = ?3",
+                    params![op.to_addr, op.coll_id, item_key_s],
+                )?;
+            }
+            crate::native::NativeNftKind::Burn => {
+                conn.execute(
+                    "UPDATE items SET owner = '' WHERE coll_id = ?1 AND item_id = ?2",
+                    params![op.coll_id, item_key_s],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Burn', ?1, ?2, ?3, '', '0', ?4, ?5)",
+                    params![op.coll_id, item_key_s, op.from_addr, h, txid],
+                )?;
             }
         }
         Ok(())
@@ -2249,6 +2548,7 @@ impl Db {
             .collect();
         Ok(AccountDto {
             address: addr.to_string(),
+            address_hex: addr.to_string(),
             owned_items,
             active_listings,
             active_offers,
@@ -2663,6 +2963,7 @@ impl Db {
 
         Ok(ProfileDto {
             address: addr.to_string(),
+            address_hex: addr.to_string(),
             summary: ProfileSummaryDto {
                 nfts_owned,
                 collections_held,

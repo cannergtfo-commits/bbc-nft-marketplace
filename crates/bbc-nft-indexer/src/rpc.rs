@@ -242,6 +242,44 @@ pub async fn fetch_all_logs<S: ChainSource + Send>(
     Ok((items, unavailable))
 }
 
+async fn fetch_native_nft_op<S: ChainSource + Send>(
+    src: &mut S,
+    height: u64,
+    block_id: &str,
+    txid: &str,
+    tx_index: usize,
+) -> Result<Option<crate::native::NativeNftOp>, String> {
+    let tx = src
+        .call("bbc_getTransaction", json!({ "txid": txid }))
+        .await?;
+    let raw = tx.get("raw").and_then(Value::as_str).unwrap_or("");
+    let Some((kind, coll_id, item_id, from_addr, to_addr)) =
+        crate::native::decode_native_nft_op(raw)
+    else {
+        return Ok(None);
+    };
+    let receipt = src.call("bbc_getReceipt", json!({ "txid": txid })).await?;
+    let status = receipt
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if status != "success" {
+        return Ok(None);
+    }
+    Ok(Some(crate::native::NativeNftOp {
+        height,
+        block_id: block_id.to_string(),
+        txid: txid.to_string(),
+        tx_index: u32::try_from(tx_index).unwrap_or(u32::MAX),
+        kind,
+        coll_id,
+        item_id,
+        from_addr,
+        to_addr,
+    }))
+}
+
 async fn block_id_at<S: ChainSource + Send>(src: &mut S, height: u64) -> Result<String, String> {
     let b = src.call("bbc_getBlock", get_block_params(height)).await?;
     let id = b
@@ -325,7 +363,10 @@ pub async fn sync_once_with<S: ChainSource + Send>(
         let g = db.lock().map_err(|_| "db mutex poisoned".to_string())?;
         g.set_meta("recommended_confirmations", &rec_conf.to_string())
             .map_err(db_err)?;
-        (g.indexed_height(), g.needs_hash_rebuild().map_err(db_err)?)
+        (
+            g.indexed_height(),
+            g.needs_hash_rebuild().map_err(db_err)? || g.needs_native_rebuild().map_err(db_err)?,
+        )
     };
 
     if market_contract.is_empty() && mint_contract.is_empty() && offers_contract.is_empty() {
@@ -333,7 +374,9 @@ pub async fn sync_once_with<S: ChainSource + Send>(
     }
 
     if rebuild {
-        warn!("indexed database has no stored block hashes; rebuilding from height 0");
+        warn!(
+            "indexed database needs a rebuild (missing block hashes or native NFT transfers); restarting from height 0"
+        );
         let g = db.lock().map_err(|_| "db mutex poisoned".to_string())?;
         g.rollback_to_ancestor(None).map_err(db_err)?;
         cur_height = 0;
@@ -423,15 +466,42 @@ pub async fn sync_once_with<S: ChainSource + Send>(
     };
     logs.retain(|l| l.height >= from && l.height <= safe_to);
 
-    // Record the canonical block id of every height in the range.
+    // Record the canonical block id of every height in the range, and collect
+    // successful top-level Module-2 ownership changes (NFT TRANSFER / MINT_TO / BURN).
     let mut blocks = Vec::new();
+    let mut native_ops = Vec::new();
     let mut h = from;
     while h <= safe_to {
-        let id = block_id_at(src, h).await?;
+        let block = src.call("bbc_getBlock", get_block_params(h)).await?;
+        let id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("bbc_getBlock({h}) missing id"))?
+            .to_ascii_lowercase();
+        if let Some(got_h) = block.get("height").and_then(Value::as_u64)
+            && got_h != h
+        {
+            return Err(format!("bbc_getBlock({h}) returned height {got_h}"));
+        }
         blocks.push(IndexedBlock {
             height: h,
-            block_id: id,
+            block_id: id.clone(),
         });
+        let tx_ids: Vec<String> = block
+            .get("tx_ids")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (tx_index, txid) in tx_ids.iter().enumerate() {
+            if let Some(op) = fetch_native_nft_op(src, h, &id, txid, tx_index).await? {
+                native_ops.push(op);
+            }
+        }
         h = h.saturating_add(1);
     }
     // Logs must belong to the canonical blocks we just recorded (detects a reorg mid-sync).
@@ -467,7 +537,7 @@ pub async fn sync_once_with<S: ChainSource + Send>(
     }
 
     let g = db.lock().map_err(|_| "db mutex poisoned".to_string())?;
-    g.commit_block_range(&blocks, &logs, safe_to)
+    g.commit_block_range(&blocks, &logs, &native_ops, safe_to)
         .map_err(db_err)?;
     Ok(safe_to)
 }
@@ -583,6 +653,9 @@ mod tests {
     struct MockNode {
         blocks: BTreeMap<u64, String>,
         logs: BTreeMap<u64, Vec<Value>>,
+        tx_ids: BTreeMap<u64, Vec<String>>,
+        txs: BTreeMap<String, String>,
+        receipts: BTreeMap<String, String>,
         unavailable: Vec<u64>,
         fail_blocks: Vec<u64>,
         page_size: usize,
@@ -616,9 +689,37 @@ mod tests {
                         return Err(format!("transient error for block {h}"));
                     }
                     match self.blocks.get(&h) {
-                        Some(id) => Ok(json!({"id": id, "height": h})),
+                        Some(id) => Ok(json!({
+                            "id": id,
+                            "height": h,
+                            "tx_ids": self.tx_ids.get(&h).cloned().unwrap_or_default(),
+                        })),
                         None => Err(format!("block {h} not found")),
                     }
+                }
+                "bbc_getTransaction" => {
+                    let txid = params
+                        .get("txid")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "bad txid".to_string())?;
+                    match self.txs.get(txid) {
+                        Some(raw) => Ok(json!({"txid": txid, "raw": raw, "height": 0})),
+                        None => Err(format!("tx {txid} not found")),
+                    }
+                }
+                "bbc_getReceipt" => {
+                    let txid = params
+                        .get("txid")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "bad txid".to_string())?;
+                    let status = self
+                        .receipts
+                        .get(txid)
+                        .cloned()
+                        .unwrap_or_else(|| "success".to_string());
+                    Ok(
+                        json!({"txid": txid, "status": status, "events": [], "events_available": true}),
+                    )
                 }
                 "bbc_getLogs" => {
                     if !params.is_object() {
@@ -1275,5 +1376,81 @@ mod tests {
         let r = sync_once_with(&mut node, &db, CONTRACT, "", "").await;
         assert_eq!(r.ok(), Some(3));
         assert!(!snapshot(&db).contains("L|1|"));
+    }
+
+    fn mint_topic() -> [u8; 32] {
+        topic("Minted")
+    }
+
+    fn minted_data(coll: u8, token_id: u64, minter: u8, remaining: u64) -> Vec<u8> {
+        let uri = format!("ipfs://example/{token_id}.json");
+        let mut data = Vec::new();
+        data.extend_from_slice(&[coll; 32]);
+        data.extend_from_slice(&token_id.to_le_bytes());
+        data.extend_from_slice(&[minter; 32]);
+        data.extend_from_slice(&1_000_000_000_000_000_000u128.to_le_bytes());
+        data.extend_from_slice(&remaining.to_le_bytes());
+        data.extend_from_slice(&(uri.len() as u16).to_le_bytes());
+        data.extend_from_slice(uri.as_bytes());
+        data
+    }
+
+    #[tokio::test]
+    async fn native_nft_transfer_updates_owner_and_profiles() {
+        let db = shared();
+        let mut node = MockNode::default();
+        for h in 0..=2u64 {
+            node.blocks.insert(h, format!("b{h}"));
+        }
+        let mint_log = json!({
+            "height": 1,
+            "block_id": "b1",
+            "txid": "mint1",
+            "tx_index": 1,
+            "index": 0,
+            "contract": "bbc1qmint",
+            "topic": hex::encode(mint_topic()),
+            "data": hex::encode(minted_data(0xc1, 324, 0xa1, 332)),
+        });
+        node.logs.insert(1, vec![mint_log]);
+        let raw =
+            crate::native::encode_native_transfer_tx(&[0xa1; 32], &[0xc1; 32], 324, &[0xb2; 32]);
+        node.tx_ids.insert(2, vec!["xfer1".to_string()]);
+        node.txs.insert("xfer1".to_string(), raw);
+        node.receipts
+            .insert("xfer1".to_string(), "success".to_string());
+
+        assert_eq!(
+            sync_once_with(&mut node, &db, "", "bbc1qmint", "")
+                .await
+                .ok(),
+            Some(2)
+        );
+
+        let coll = hex::encode([0xc1; 32]);
+        let minter = hex::encode([0xa1; 32]);
+        let recipient = hex::encode([0xb2; 32]);
+        let item = db
+            .lock()
+            .ok()
+            .and_then(|g| g.get_item(&coll, 324).ok().flatten());
+        assert_eq!(
+            item.as_ref().map(|d| d.item.owner.clone()),
+            Some(recipient.clone())
+        );
+        let prev = db
+            .lock()
+            .ok()
+            .and_then(|g| g.get_profile(&minter, None).ok());
+        assert_eq!(prev.as_ref().map(|p| p.summary.nfts_owned), Some(0));
+        let next = db
+            .lock()
+            .ok()
+            .and_then(|g| g.get_profile(&recipient, None).ok());
+        assert_eq!(next.as_ref().map(|p| p.summary.nfts_owned), Some(1));
+        assert!(
+            next.as_ref()
+                .is_some_and(|p| p.owned_items.iter().any(|it| it.item.item_id == 324))
+        );
     }
 }
