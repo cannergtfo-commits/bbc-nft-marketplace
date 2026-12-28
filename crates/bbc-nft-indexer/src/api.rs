@@ -29,7 +29,13 @@ const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const APP_JS: &str = include_str!("../../../web/app.js");
 const MINT_ART_JS: &str = include_str!("../../../web/mint-art.js");
-const FAVICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='16' fill='#2081e2'/><text x='16' y='22' text-anchor='middle' fill='#fff' font-size='18' font-family='sans-serif' font-weight='700'>B</text></svg>";
+const FAVICON_ICO: &[u8] = include_bytes!("../../../web/brand/favicon.ico");
+const FAVICON_PNG_16: &[u8] = include_bytes!("../../../web/brand/favicon-16.png");
+const FAVICON_PNG_32: &[u8] = include_bytes!("../../../web/brand/favicon-32.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../../../web/brand/apple-touch-icon.png");
+const ICON_192: &[u8] = include_bytes!("../../../web/brand/icon-192.png");
+const LOGO_128: &[u8] = include_bytes!("../../../web/brand/logo-128.png");
+const OG_IMAGE: &[u8] = include_bytes!("../../../web/brand/og-image.png");
 
 /// Default Blazar Bot Chain explorer used to build `/#/tx/<txid>` links on the mint page.
 pub const DEFAULT_EXPLORER_BASE_URL: &str = "https://explorer.blazarforce.net";
@@ -139,8 +145,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/mint-art.js", get(serve_mint_art))
-        .route("/favicon.svg", get(serve_favicon))
-        .route("/favicon.ico", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/favicon.svg", get(serve_favicon_ico))
+        .route("/favicon-16x16.png", get(serve_favicon_16))
+        .route("/favicon-32x32.png", get(serve_favicon_32))
+        .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
+        .route("/apple-touch-icon-precomposed.png", get(serve_apple_touch_icon))
+        .route("/icon-192.png", get(serve_icon_192))
+        .route("/brand/logo-128.png", get(serve_logo_128))
+        .route("/og-image.png", get(serve_og_image))
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/collections", get(list_collections))
@@ -253,15 +266,46 @@ async fn serve_js() -> Response {
         .into_response()
 }
 
-async fn serve_favicon() -> Response {
+fn brand_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
     (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
-        )],
-        FAVICON_SVG,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        bytes,
     )
         .into_response()
+}
+
+async fn serve_favicon_ico() -> Response {
+    brand_asset("image/x-icon", FAVICON_ICO)
+}
+
+async fn serve_favicon_16() -> Response {
+    brand_asset("image/png", FAVICON_PNG_16)
+}
+
+async fn serve_favicon_32() -> Response {
+    brand_asset("image/png", FAVICON_PNG_32)
+}
+
+async fn serve_apple_touch_icon() -> Response {
+    brand_asset("image/png", APPLE_TOUCH_ICON)
+}
+
+async fn serve_icon_192() -> Response {
+    brand_asset("image/png", ICON_192)
+}
+
+async fn serve_logo_128() -> Response {
+    brand_asset("image/png", LOGO_128)
+}
+
+async fn serve_og_image() -> Response {
+    brand_asset("image/png", OG_IMAGE)
 }
 
 async fn serve_mint_art() -> Response {

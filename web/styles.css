@@ -57,9 +57,9 @@ html, body { max-width: 100%; overflow-x: clip; }
 }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-mark {
-  width: 36px; height: 36px; border-radius: 50%;
-  background: var(--accent); color: #fff;
-  display: grid; place-items: center; font-weight: 800; font-size: 1.1rem;
+  width: 40px; height: 40px; border-radius: 10px;
+  display: block; flex: none;
+  box-shadow: 0 1px 4px rgba(4, 17, 29, 0.18);
 }
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
 .brand-text small { color: var(--text-muted); font-size: 0.72rem; }
