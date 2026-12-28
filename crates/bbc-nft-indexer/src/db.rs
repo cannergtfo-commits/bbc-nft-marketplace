@@ -59,7 +59,18 @@ pub struct CollectionDto {
     pub owners_count: i64,
     pub floor_bbc: Option<String>,
     pub volume_bbc: String,
+    pub volume_base: String,
     pub sales_count: i64,
+    pub banner_url: String,
+    pub avatar_url: String,
+    pub accent_color: String,
+    pub website_url: String,
+    pub twitter_url: String,
+    pub discord_url: String,
+    pub claimed: bool,
+    pub claimed_by: String,
+    pub claimed_at: u64,
+    pub imperial: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -456,6 +467,59 @@ fn sql_height(h: u64) -> i64 {
 
 type CollectionRow = (String, String, String, String, u8, u16, String, String, u64);
 
+struct CollectionStats {
+    items_count: i64,
+    owners_count: i64,
+    floor_bbc: Option<String>,
+    volume_bbc: String,
+    sales_count: i64,
+    volume_base: u128,
+}
+
+#[derive(Clone, Debug)]
+struct StoredCollectionProfile {
+    description: String,
+    banner_url: String,
+    has_banner_blob: bool,
+    avatar_url: String,
+    has_avatar_blob: bool,
+    accent_color: String,
+    website_url: String,
+    twitter_url: String,
+    discord_url: String,
+    claimed_at: u64,
+    claimed_by: String,
+}
+
+/// Challenge row loaded for creator-profile verification.
+#[derive(Clone, Debug)]
+pub struct ProfileChallengeRow {
+    pub coll_id: String,
+    pub creator: String,
+    pub message: String,
+    pub expires_at: u64,
+    pub used: bool,
+}
+
+/// Validated profile fields written after a successful creator signature.
+#[derive(Clone, Debug, Default)]
+pub struct CollectionProfileWrite {
+    pub description: String,
+    pub banner_url: String,
+    pub banner_blob: Option<Vec<u8>>,
+    pub banner_content_type: String,
+    pub avatar_url: String,
+    pub avatar_blob: Option<Vec<u8>>,
+    pub avatar_content_type: String,
+    pub accent_color: String,
+    pub website_url: String,
+    pub twitter_url: String,
+    pub discord_url: String,
+    pub claimed_at: u64,
+    pub claimed_by: String,
+    pub updated_at: u64,
+}
+
 fn parse_base_or_zero(s: &str) -> u128 {
     s.parse::<u128>().unwrap_or(0)
 }
@@ -627,6 +691,34 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_listings_seller ON listings(seller, status);
             CREATE INDEX IF NOT EXISTS idx_offers_buyer ON offers(buyer, status);
             CREATE INDEX IF NOT EXISTS idx_collection_offers_buyer ON collection_offers(buyer, status);
+            CREATE TABLE IF NOT EXISTS collection_profiles (
+                coll_id TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                banner_url TEXT NOT NULL DEFAULT '',
+                banner_blob BLOB,
+                banner_content_type TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT NOT NULL DEFAULT '',
+                avatar_blob BLOB,
+                avatar_content_type TEXT NOT NULL DEFAULT '',
+                accent_color TEXT NOT NULL DEFAULT '',
+                website_url TEXT NOT NULL DEFAULT '',
+                twitter_url TEXT NOT NULL DEFAULT '',
+                discord_url TEXT NOT NULL DEFAULT '',
+                claimed_at INTEGER NOT NULL DEFAULT 0,
+                claimed_by TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS collection_profile_challenges (
+                nonce TEXT PRIMARY KEY,
+                coll_id TEXT NOT NULL,
+                creator TEXT NOT NULL,
+                message TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_profile_challenges_coll
+                ON collection_profile_challenges(coll_id, expires_at);
             ",
         )?;
         // Pre-release databases created before the placeholder columns existed: add them.
@@ -1977,10 +2069,7 @@ impl Db {
         })
     }
 
-    fn collection_stats(
-        &self,
-        coll_id: &str,
-    ) -> Result<(i64, i64, Option<String>, String, i64), rusqlite::Error> {
+    fn collection_stats(&self, coll_id: &str) -> Result<CollectionStats, rusqlite::Error> {
         let items_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM items WHERE coll_id = ?1",
             params![coll_id],
@@ -2010,22 +2099,23 @@ impl Db {
             vol = vol.saturating_add(parse_base_or_zero(&row?));
             sales = sales.saturating_add(1);
         }
-        Ok((
+        Ok(CollectionStats {
             items_count,
             owners_count,
-            min_price.map(format_bbc),
-            format_bbc(vol),
-            sales,
-        ))
+            floor_bbc: min_price.map(format_bbc),
+            volume_bbc: format_bbc(vol),
+            sales_count: sales,
+            volume_base: vol,
+        })
     }
 
     pub fn list_collections(&self, limit: i64) -> Result<Vec<CollectionDto>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT id, creator, name, description, flags, royalty_bps, metadata_hash, art_seed, created_height
-             FROM collections ORDER BY created_height ASC LIMIT ?1",
+             FROM collections",
         )?;
         let raw: Vec<CollectionRow> = stmt
-            .query_map(params![clamp_list_limit(Some(limit))], |r| {
+            .query_map([], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -2040,8 +2130,27 @@ impl Db {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut out = Vec::with_capacity(raw.len());
-        for (
+        let mut ranked: Vec<(u128, CollectionDto)> = Vec::with_capacity(raw.len());
+        for row in raw {
+            let dto = self.collection_dto_from_row(row)?;
+            let volume = parse_base_or_zero(&dto.volume_base);
+            ranked.push((volume, dto));
+        }
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.items_count.cmp(&a.1.items_count))
+                .then_with(|| a.1.created_height.cmp(&b.1.created_height))
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
+        let take = usize::try_from(clamp_list_limit(Some(limit))).unwrap_or(100);
+        Ok(ranked.into_iter().map(|(_, dto)| dto).take(take).collect())
+    }
+
+    fn collection_dto_from_row(
+        &self,
+        row: CollectionRow,
+    ) -> Result<CollectionDto, rusqlite::Error> {
+        let (
             id,
             creator,
             name,
@@ -2051,29 +2160,81 @@ impl Db {
             metadata_hash,
             art_seed,
             created_height,
-        ) in raw
-        {
-            let (items_count, owners_count, floor_bbc, volume_bbc, sales_count) =
-                self.collection_stats(&id)?;
-            out.push(CollectionDto {
-                id,
-                creator,
-                name,
-                description,
-                flags,
-                royalty_bps,
-                enforced_royalty_bps: royalty_bps.min(2500),
-                metadata_hash,
-                art_seed,
-                created_height,
-                items_count,
-                owners_count,
-                floor_bbc,
-                volume_bbc,
-                sales_count,
-            });
+        ) = row;
+        let stats = self.collection_stats(&id)?;
+        let mut dto = CollectionDto {
+            id,
+            creator,
+            name,
+            description,
+            flags,
+            royalty_bps,
+            enforced_royalty_bps: royalty_bps.min(2500),
+            metadata_hash,
+            art_seed,
+            created_height,
+            items_count: stats.items_count,
+            owners_count: stats.owners_count,
+            floor_bbc: stats.floor_bbc,
+            volume_bbc: stats.volume_bbc,
+            volume_base: stats.volume_base.to_string(),
+            sales_count: stats.sales_count,
+            banner_url: String::new(),
+            avatar_url: String::new(),
+            accent_color: String::new(),
+            website_url: String::new(),
+            twitter_url: String::new(),
+            discord_url: String::new(),
+            claimed: false,
+            claimed_by: String::new(),
+            claimed_at: 0,
+            imperial: false,
+        };
+        self.apply_profile_overlay(&mut dto)?;
+        Ok(dto)
+    }
+
+    fn apply_profile_overlay(&self, dto: &mut CollectionDto) -> Result<(), rusqlite::Error> {
+        dto.imperial = crate::profile::is_imperial_tesserae(&dto.id, &dto.name);
+        if dto.imperial {
+            dto.description = crate::profile::IMPERIAL_BIO.to_string();
+            dto.banner_url = crate::profile::IMPERIAL_BANNER_PATH.to_string();
+            dto.accent_color = crate::profile::IMPERIAL_ACCENT.to_string();
         }
-        Ok(out)
+        let Some(profile) = self.load_collection_profile(&dto.id)? else {
+            return Ok(());
+        };
+        if !profile.description.is_empty() {
+            dto.description = profile.description;
+        }
+        let banner = crate::profile::media_public_url(
+            &dto.id,
+            "banner",
+            &profile.banner_url,
+            profile.has_banner_blob,
+        );
+        if !banner.is_empty() {
+            dto.banner_url = banner;
+        }
+        let avatar = crate::profile::media_public_url(
+            &dto.id,
+            "avatar",
+            &profile.avatar_url,
+            profile.has_avatar_blob,
+        );
+        if !avatar.is_empty() {
+            dto.avatar_url = avatar;
+        }
+        if !profile.accent_color.is_empty() {
+            dto.accent_color = profile.accent_color;
+        }
+        dto.website_url = profile.website_url;
+        dto.twitter_url = profile.twitter_url;
+        dto.discord_url = profile.discord_url;
+        dto.claimed = profile.claimed_at > 0 && !profile.claimed_by.is_empty();
+        dto.claimed_by = profile.claimed_by;
+        dto.claimed_at = profile.claimed_at;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2127,25 +2288,17 @@ impl Db {
         else {
             return Ok(None);
         };
-        let (items_count, owners_count, floor_bbc, volume_bbc, sales_count) =
-            self.collection_stats(&id)?;
-        let collection = CollectionDto {
+        let collection = self.collection_dto_from_row((
             id,
             creator,
             name,
             description,
             flags,
             royalty_bps,
-            enforced_royalty_bps: royalty_bps.min(2500),
             metadata_hash,
             art_seed,
             created_height,
-            items_count,
-            owners_count,
-            floor_bbc,
-            volume_bbc,
-            sales_count,
-        };
+        ))?;
         let items_limit = clamp_collection_items_limit(Some(limit));
         let items_offset = clamp_collection_items_offset(Some(offset));
         let (items, items_total) =
@@ -3165,6 +3318,29 @@ impl Db {
     }
 
     #[cfg(test)]
+    pub fn conn_insert_collection_for_test(
+        &self,
+        coll_id: &str,
+        creator: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO collections(id, creator, name, description, metadata_hash, created_height)
+             VALUES(?1, ?2, 'Claim Test', 'original', '', 1)",
+            params![coll_id, creator],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn expire_profile_challenge_for_test(&self, nonce: &str) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE collection_profile_challenges SET expires_at = 1 WHERE nonce = ?1",
+            params![nonce],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn insert_test_item(
         &self,
         coll_id: &str,
@@ -3390,6 +3566,230 @@ impl Db {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    fn load_collection_profile(
+        &self,
+        coll_id: &str,
+    ) -> Result<Option<StoredCollectionProfile>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT description, banner_url, banner_blob IS NOT NULL AND length(banner_blob) > 0,
+                        avatar_url, avatar_blob IS NOT NULL AND length(avatar_blob) > 0,
+                        accent_color, website_url, twitter_url, discord_url, claimed_at, claimed_by
+                 FROM collection_profiles WHERE coll_id = ?1",
+                params![coll_id],
+                |r| {
+                    Ok(StoredCollectionProfile {
+                        description: r.get(0)?,
+                        banner_url: r.get(1)?,
+                        has_banner_blob: r.get::<_, i64>(2)? != 0,
+                        avatar_url: r.get(3)?,
+                        has_avatar_blob: r.get::<_, i64>(4)? != 0,
+                        accent_color: r.get(5)?,
+                        website_url: r.get(6)?,
+                        twitter_url: r.get(7)?,
+                        discord_url: r.get(8)?,
+                        claimed_at: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                        claimed_by: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Load a stored banner or avatar blob, if the creator uploaded one.
+    pub fn profile_media_blob(
+        &self,
+        coll_id: &str,
+        kind: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, rusqlite::Error> {
+        let sql = match kind {
+            "banner" => {
+                "SELECT banner_blob, banner_content_type FROM collection_profiles WHERE coll_id = ?1"
+            }
+            "avatar" => {
+                "SELECT avatar_blob, avatar_content_type FROM collection_profiles WHERE coll_id = ?1"
+            }
+            _ => return Ok(None),
+        };
+        let row: Option<(Option<Vec<u8>>, String)> = self
+            .conn
+            .query_row(sql, params![coll_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.and_then(|(blob, ctype)| blob.filter(|b| !b.is_empty()).map(|b| (b, ctype))))
+    }
+
+    /// Stored remote banner/avatar URL, if any.
+    pub fn profile_media_url(
+        &self,
+        coll_id: &str,
+        kind: &str,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        let sql = match kind {
+            "banner" => "SELECT banner_url FROM collection_profiles WHERE coll_id = ?1",
+            "avatar" => "SELECT avatar_url FROM collection_profiles WHERE coll_id = ?1",
+            _ => return Ok(None),
+        };
+        let url: Option<String> = self
+            .conn
+            .query_row(sql, params![coll_id], |r| r.get(0))
+            .optional()?;
+        Ok(url.filter(|u| !u.is_empty()))
+    }
+
+    /// Collection creator hex identity, if the collection exists.
+    pub fn collection_creator(&self, coll_id: &str) -> Result<Option<String>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT creator FROM collections WHERE id = ?1",
+                params![coll_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Insert a single-use profile challenge.
+    pub fn insert_profile_challenge(
+        &self,
+        nonce: &str,
+        coll_id: &str,
+        creator: &str,
+        message: &str,
+        expires_at: u64,
+        created_at: u64,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "DELETE FROM collection_profile_challenges WHERE expires_at < ?1 OR used = 1",
+            params![i64::try_from(created_at).unwrap_or(i64::MAX)],
+        )?;
+        self.conn.execute(
+            "INSERT INTO collection_profile_challenges(nonce, coll_id, creator, message, expires_at, used, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![
+                nonce,
+                coll_id,
+                creator,
+                message,
+                i64::try_from(expires_at).unwrap_or(i64::MAX),
+                i64::try_from(created_at).unwrap_or(0)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load an unused challenge by nonce.
+    pub fn load_profile_challenge(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<ProfileChallengeRow>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT coll_id, creator, message, expires_at, used
+                 FROM collection_profile_challenges WHERE nonce = ?1",
+                params![nonce],
+                |r| {
+                    Ok(ProfileChallengeRow {
+                        coll_id: r.get(0)?,
+                        creator: r.get(1)?,
+                        message: r.get(2)?,
+                        expires_at: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                        used: r.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Mark a challenge used. Returns false if it was already consumed.
+    pub fn consume_profile_challenge(&self, nonce: &str) -> Result<bool, rusqlite::Error> {
+        let n = self.conn.execute(
+            "UPDATE collection_profile_challenges SET used = 1 WHERE nonce = ?1 AND used = 0",
+            params![nonce],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Persist a verified creator profile update.
+    pub fn save_collection_profile(
+        &self,
+        coll_id: &str,
+        profile: &CollectionProfileWrite,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO collection_profiles(
+                coll_id, description, banner_url, banner_blob, banner_content_type,
+                avatar_url, avatar_blob, avatar_content_type, accent_color,
+                website_url, twitter_url, discord_url, claimed_at, claimed_by, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(coll_id) DO UPDATE SET
+                description = excluded.description,
+                banner_url = excluded.banner_url,
+                banner_blob = excluded.banner_blob,
+                banner_content_type = excluded.banner_content_type,
+                avatar_url = excluded.avatar_url,
+                avatar_blob = excluded.avatar_blob,
+                avatar_content_type = excluded.avatar_content_type,
+                accent_color = excluded.accent_color,
+                website_url = excluded.website_url,
+                twitter_url = excluded.twitter_url,
+                discord_url = excluded.discord_url,
+                claimed_at = CASE WHEN collection_profiles.claimed_at = 0 THEN excluded.claimed_at ELSE collection_profiles.claimed_at END,
+                claimed_by = CASE WHEN collection_profiles.claimed_by = '' THEN excluded.claimed_by ELSE collection_profiles.claimed_by END,
+                updated_at = excluded.updated_at",
+            params![
+                coll_id,
+                profile.description,
+                profile.banner_url,
+                profile.banner_blob,
+                profile.banner_content_type,
+                profile.avatar_url,
+                profile.avatar_blob,
+                profile.avatar_content_type,
+                profile.accent_color,
+                profile.website_url,
+                profile.twitter_url,
+                profile.discord_url,
+                i64::try_from(profile.claimed_at).unwrap_or(0),
+                profile.claimed_by,
+                i64::try_from(profile.updated_at).unwrap_or(0)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Drop customizations so collection defaults show again. Claim metadata is kept.
+    pub fn reset_collection_profile(
+        &self,
+        coll_id: &str,
+        claimed_by: &str,
+        now: u64,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO collection_profiles(coll_id, claimed_at, claimed_by, updated_at)
+             VALUES(?1, ?2, ?3, ?2)
+             ON CONFLICT(coll_id) DO UPDATE SET
+                description = '',
+                banner_url = '',
+                banner_blob = NULL,
+                banner_content_type = '',
+                avatar_url = '',
+                avatar_blob = NULL,
+                avatar_content_type = '',
+                accent_color = '',
+                website_url = '',
+                twitter_url = '',
+                discord_url = '',
+                claimed_at = CASE WHEN collection_profiles.claimed_at = 0 THEN excluded.claimed_at ELSE collection_profiles.claimed_at END,
+                claimed_by = CASE WHEN collection_profiles.claimed_by = '' THEN excluded.claimed_by ELSE collection_profiles.claimed_by END,
+                updated_at = excluded.updated_at",
+            params![
+                coll_id,
+                i64::try_from(now).unwrap_or(0),
+                claimed_by
+            ],
+        )?;
+        Ok(())
     }
 
     /// Deterministic dump of every derived projection (tests compare states across reorgs).
@@ -4983,5 +5383,107 @@ mod tests {
 
         // Index schema remains 2 (no rebuild required)
         assert_eq!(db.get_meta("index_schema").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn list_collections_sorts_by_total_volume_desc_numeric() {
+        let db = Db::open(":memory:").unwrap();
+        let low = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let high = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mid = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let tie_a = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let tie_b = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        for (id, height, name) in [
+            (low, 10i64, "Low Volume"),
+            (high, 20, "High Volume"),
+            (mid, 30, "Mid Volume"),
+            (tie_a, 40, "Tie A"),
+            (tie_b, 50, "Tie B"),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO collections(id, creator, name, metadata_hash, created_height)
+                     VALUES(?1, 'aa', ?2, '', ?3)",
+                    params![id, name, height],
+                )
+                .unwrap();
+        }
+        db.insert_test_item(low, 1, "aa").unwrap();
+        db.insert_test_item(high, 1, "aa").unwrap();
+        db.insert_test_item(mid, 1, "aa").unwrap();
+        db.insert_test_item(tie_a, 1, "aa").unwrap();
+        db.insert_test_item(tie_a, 2, "aa").unwrap();
+        db.insert_test_item(tie_b, 1, "aa").unwrap();
+
+        // 9 BBC vs 10 BBC must not sort lexicographically ("9..." > "10...").
+        let nine = (9u128.saturating_mul(ONE_BBC)).to_string();
+        let ten = (10u128.saturating_mul(ONE_BBC)).to_string();
+        let two = (2u128.saturating_mul(ONE_BBC)).to_string();
+        for (coll, amount, txid) in [
+            (low, nine.as_str(), "t-low"),
+            (high, ten.as_str(), "t-high"),
+            (mid, two.as_str(), "t-mid"),
+            (tie_a, two.as_str(), "t-tie-a"),
+            (tie_b, two.as_str(), "t-tie-b"),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Sale', ?1, '1', 'aa', 'bb', ?2, 11, ?3)",
+                    params![coll, amount, txid],
+                )
+                .unwrap();
+        }
+
+        let listed = db.list_collections(100).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|c| c.id.as_str()).collect();
+        // Volume desc, then items_count desc, then created_height asc.
+        assert_eq!(ids, vec![high, low, tie_a, mid, tie_b]);
+        assert_eq!(listed[0].volume_base, ten);
+        assert_eq!(listed[1].volume_base, nine);
+        // Numeric check: 10e18 > 9e18 even though "9..." > "10..." as strings.
+        assert!(
+            parse_base_or_zero(&listed[0].volume_base) > parse_base_or_zero(&listed[1].volume_base)
+        );
+        assert!(listed[1].volume_base.as_str() > listed[0].volume_base.as_str());
+    }
+
+    #[test]
+    fn imperial_bio_overlays_existing_rows_until_customized() {
+        let db = Db::open(":memory:").unwrap();
+        let coll = crate::profile::IMPERIAL_COLLECTION_ID;
+        db.conn
+            .execute(
+                "INSERT INTO collections(id, creator, name, description, metadata_hash, created_height)
+                 VALUES(?1, 'aa', 'Imperial Tesserae', 'old short bio', '', 1)",
+                params![coll],
+            )
+            .unwrap();
+        let before = db.get_collection(coll).unwrap().unwrap();
+        assert_eq!(before.collection.description, crate::profile::IMPERIAL_BIO);
+        assert_eq!(
+            before.collection.banner_url,
+            crate::profile::IMPERIAL_BANNER_PATH
+        );
+        assert!(before.collection.imperial);
+
+        db.save_collection_profile(
+            coll,
+            &CollectionProfileWrite {
+                description: "Creator bio override".to_string(),
+                claimed_at: 10,
+                claimed_by: "aa".to_string(),
+                updated_at: 10,
+                ..CollectionProfileWrite::default()
+            },
+        )
+        .unwrap();
+        let after = db.get_collection(coll).unwrap().unwrap();
+        assert_eq!(after.collection.description, "Creator bio override");
+        assert!(after.collection.claimed);
+        assert_eq!(
+            after.collection.banner_url,
+            crate::profile::IMPERIAL_BANNER_PATH
+        );
     }
 }

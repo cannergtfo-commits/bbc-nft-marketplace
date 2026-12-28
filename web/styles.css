@@ -162,11 +162,79 @@ tr:last-child td { border-bottom: none; }
 tbody tr.clickable:hover { background: var(--bg-soft); cursor: pointer; }
 
 .coll-banner {
+  --coll-accent: var(--accent);
   border-radius: 16px; border: 1px solid var(--border); overflow: hidden;
   background: var(--bg-card); margin-bottom: 24px; box-shadow: var(--shadow);
 }
-.coll-banner-art { height: 140px; width: 100%; background: linear-gradient(120deg, #1b4f9c, #2081e2, #0d2a52); }
+.coll-banner-art {
+  height: 140px; width: 100%;
+  background: linear-gradient(120deg, #1b4f9c, #2081e2, #0d2a52);
+  background-size: cover; background-position: center; background-repeat: no-repeat;
+  position: relative;
+}
+.coll-banner.has-banner .coll-banner-art {
+  height: 260px;
+  background-color: #1a140c;
+}
+.coll-banner.has-banner .coll-banner-art::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(180deg, rgba(8, 10, 16, 0.08), rgba(8, 10, 16, 0.42));
+  pointer-events: none;
+}
+.coll-banner-avatar {
+  position: absolute; left: 24px; bottom: -28px; z-index: 2;
+  width: 72px; height: 72px; border-radius: 16px; object-fit: cover;
+  border: 3px solid var(--bg-card); box-shadow: var(--shadow);
+  background: var(--bg-soft);
+}
+.coll-banner.has-avatar .coll-banner-body { padding-top: 40px; }
 .coll-banner-body { padding: 20px 24px; display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; align-items: flex-end; }
+.coll-banner.imperial {
+  border: 1px solid transparent;
+  background:
+    linear-gradient(var(--bg-card), var(--bg-card)) padding-box,
+    linear-gradient(135deg, #f3d27a, #c9a227 38%, #8a6a2f 70%, #f6e7b2) border-box;
+  box-shadow: 0 8px 28px rgba(138, 106, 47, 0.16);
+}
+.coll-banner.imperial .pill,
+.coll-banner.imperial .coll-id-pill {
+  background: rgba(201, 162, 39, 0.12);
+  border-color: rgba(201, 162, 39, 0.38);
+  color: #7a5b16;
+}
+[data-theme="dark"] .coll-banner.imperial .pill,
+[data-theme="dark"] .coll-banner.imperial .coll-id-pill {
+  color: #f3d27a;
+}
+.coll-banner.themed .pill.accent {
+  background: color-mix(in srgb, var(--coll-accent) 14%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--coll-accent) 45%, var(--border));
+  color: var(--coll-accent);
+}
+.coll-claim-link {
+  background: none; border: none; padding: 0; color: var(--text-muted);
+  font-size: 0.82rem; cursor: pointer; text-decoration: underline;
+}
+.coll-socials { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.coll-socials a { color: var(--accent); font-size: 0.86rem; font-weight: 600; }
+.profile-editor { display: grid; gap: 14px; }
+.profile-preview {
+  border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--bg-soft);
+}
+.profile-preview-art {
+  height: 140px; background: linear-gradient(120deg, #1b4f9c, #2081e2, #0d2a52);
+  background-size: cover; background-position: center; position: relative;
+}
+.profile-preview-art img.avatar {
+  position: absolute; left: 12px; bottom: -18px; width: 48px; height: 48px;
+  border-radius: 12px; object-fit: cover; border: 2px solid var(--bg-card);
+}
+.profile-preview-body { padding: 28px 14px 14px; }
+.modal-card.wide { max-width: 760px; }
+@media (max-width: 720px) {
+  .coll-banner.has-banner .coll-banner-art { height: 160px; }
+  .coll-banner-avatar { width: 56px; height: 56px; left: 16px; bottom: -22px; }
+}
 .coll-id-pill {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 10px; border-radius: 999px; background: var(--bg-soft);
