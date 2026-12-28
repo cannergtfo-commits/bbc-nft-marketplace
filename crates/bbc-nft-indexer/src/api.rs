@@ -14,7 +14,7 @@ use crate::db::{
 use crate::ipfs::{cid_path_ok, fetch_bytes, ipfs_to_http, parse_metadata_json};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -36,6 +36,7 @@ const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../../../web/brand/apple-touch-i
 const ICON_192: &[u8] = include_bytes!("../../../web/brand/icon-192.png");
 const LOGO_128: &[u8] = include_bytes!("../../../web/brand/logo-128.png");
 const OG_IMAGE: &[u8] = include_bytes!("../../../web/brand/og-image.png");
+const IMPERIAL_BANNER: &[u8] = include_bytes!("../../../web/brand/imperial-tesserae-banner.webp");
 
 /// Default Blazar Bot Chain explorer used to build `/#/tx/<txid>` links on the mint page.
 pub const DEFAULT_EXPLORER_BASE_URL: &str = "https://explorer.blazarforce.net";
@@ -150,14 +151,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/favicon-16x16.png", get(serve_favicon_16))
         .route("/favicon-32x32.png", get(serve_favicon_32))
         .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
-        .route("/apple-touch-icon-precomposed.png", get(serve_apple_touch_icon))
+        .route(
+            "/apple-touch-icon-precomposed.png",
+            get(serve_apple_touch_icon),
+        )
         .route("/icon-192.png", get(serve_icon_192))
         .route("/brand/logo-128.png", get(serve_logo_128))
+        .route(
+            "/brand/imperial-tesserae-banner.webp",
+            get(serve_imperial_banner),
+        )
         .route("/og-image.png", get(serve_og_image))
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/collections", get(list_collections))
         .route("/api/v1/collections/{id}", get(get_collection))
+        .route(
+            "/api/v1/collections/{id}/profile/challenge",
+            post(profile_challenge),
+        )
+        .route("/api/v1/collections/{id}/profile", post(profile_update))
+        .route(
+            "/api/v1/collections/{id}/profile/reset",
+            post(profile_reset),
+        )
+        .route("/api/v1/collections/{id}/media/{kind}", get(profile_media))
         .route("/api/v1/items", get(list_items))
         .route("/api/v1/items/{coll}/{id}", get(get_item))
         .route("/api/v1/mint/status", get(mint_status))
@@ -224,6 +242,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/tx/encode/mint", post(tx_mint))
         .route("/api/v1/tx/encode/mint-init", post(tx_mint_init))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(state)
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
@@ -306,6 +325,10 @@ async fn serve_logo_128() -> Response {
 
 async fn serve_og_image() -> Response {
     brand_asset("image/png", OG_IMAGE)
+}
+
+async fn serve_imperial_banner() -> Response {
+    brand_asset("image/webp", IMPERIAL_BANNER)
 }
 
 async fn serve_mint_art() -> Response {
@@ -1583,6 +1606,377 @@ async fn tx_mint_init(State(st): State<AppState>, Json(req): Json<MintInitReq>) 
     .into_response()
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn random_nonce_hex() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    getrandom::getrandom(&mut buf).map_err(|_| "rng failure".to_string())?;
+    Ok(hex::encode(buf))
+}
+
+#[derive(Serialize)]
+struct ProfileChallengeDto {
+    collection_id: String,
+    creator: String,
+    nonce: String,
+    expires_at: u64,
+    message: String,
+    sign_context: &'static str,
+    scheme: &'static str,
+}
+
+#[derive(Deserialize)]
+struct ProfileAuthBody {
+    nonce: String,
+    public_key_hex: String,
+    signature_hex: String,
+}
+
+#[derive(Deserialize)]
+struct ProfileUpdateBody {
+    nonce: String,
+    public_key_hex: String,
+    signature_hex: String,
+    description: Option<String>,
+    banner_url: Option<String>,
+    banner_upload_b64: Option<String>,
+    avatar_url: Option<String>,
+    avatar_upload_b64: Option<String>,
+    accent_color: Option<String>,
+    website_url: Option<String>,
+    twitter_url: Option<String>,
+    discord_url: Option<String>,
+}
+
+fn normalize_coll_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("0x");
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed.to_ascii_lowercase())
+    } else {
+        Err("collection id must be 64 hex characters".to_string())
+    }
+}
+
+async fn profile_challenge(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    let coll_id = match normalize_coll_id(&id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    let creator = match db.collection_creator(&coll_id) {
+        Ok(Some(c)) if !c.is_empty() => c,
+        Ok(_) => return err_resp(StatusCode::NOT_FOUND, "collection not found"),
+        Err(e) => return db_err_resp("profile_challenge", e),
+    };
+    let nonce = match random_nonce_hex() {
+        Ok(n) => n,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let now = unix_now();
+    let expires_at = now.saturating_add(crate::profile::CHALLENGE_TTL_SECS);
+    let message = crate::profile::challenge_message(&coll_id, &creator, &nonce, expires_at);
+    if let Err(e) =
+        db.insert_profile_challenge(&nonce, &coll_id, &creator, &message, expires_at, now)
+    {
+        return db_err_resp("profile_challenge", e);
+    }
+    Json(ProfileChallengeDto {
+        collection_id: coll_id,
+        creator,
+        nonce,
+        expires_at,
+        message,
+        sign_context: "BBC/v1/wallet-message",
+        scheme: "ML-DSA-65",
+    })
+    .into_response()
+}
+
+fn verify_profile_auth(
+    db: &crate::db::Db,
+    coll_id: &str,
+    nonce: &str,
+    public_key_hex: &str,
+    signature_hex: &str,
+    now: u64,
+) -> Result<String, Response> {
+    let creator = match db.collection_creator(coll_id) {
+        Ok(Some(c)) if !c.is_empty() => c,
+        Ok(_) => {
+            return Err(err_resp(StatusCode::NOT_FOUND, "collection not found"));
+        }
+        Err(e) => return Err(db_err_resp("profile_auth", e)),
+    };
+    let challenge = match db.load_profile_challenge(nonce) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "unknown challenge nonce",
+            ));
+        }
+        Err(e) => return Err(db_err_resp("profile_auth", e)),
+    };
+    if challenge.used {
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "challenge nonce already used",
+        ));
+    }
+    if challenge.expires_at <= now {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, "challenge expired"));
+    }
+    if challenge.coll_id != coll_id || challenge.creator != creator {
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "challenge does not match this collection",
+        ));
+    }
+    if let Err(e) = crate::sig::verify_creator_wallet_signature(
+        &creator,
+        public_key_hex,
+        challenge.message.as_bytes(),
+        signature_hex,
+    ) {
+        return Err(err_resp(StatusCode::UNAUTHORIZED, e));
+    }
+    match db.consume_profile_challenge(nonce) {
+        Ok(true) => Ok(creator),
+        Ok(false) => Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "challenge nonce already used",
+        )),
+        Err(e) => Err(db_err_resp("profile_auth", e)),
+    }
+}
+
+fn parse_optional_image(
+    url: Option<&str>,
+    upload_b64: Option<&str>,
+) -> Result<(String, Option<Vec<u8>>, String), String> {
+    if let Some(raw) = upload_b64.map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = crate::profile::decode_image_b64(raw)?;
+        let ctype = crate::profile::image_content_type(&bytes)?.to_string();
+        return Ok((String::new(), Some(bytes), ctype));
+    }
+    let stored = crate::profile::validate_image_url(url.unwrap_or(""))?;
+    Ok((stored, None, String::new()))
+}
+
+async fn profile_update(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ProfileUpdateBody>,
+) -> Response {
+    let coll_id = match normalize_coll_id(&id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let description =
+        match crate::profile::validate_description(body.description.as_deref().unwrap_or("")) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        };
+    let accent =
+        match crate::profile::validate_accent_color(body.accent_color.as_deref().unwrap_or("")) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        };
+    let website = match crate::profile::validate_social_url(
+        body.website_url.as_deref().unwrap_or(""),
+        "website_url",
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let twitter = match crate::profile::validate_social_url(
+        body.twitter_url.as_deref().unwrap_or(""),
+        "twitter_url",
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let discord = match crate::profile::validate_social_url(
+        body.discord_url.as_deref().unwrap_or(""),
+        "discord_url",
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let (banner_url, banner_blob, banner_ct) = match parse_optional_image(
+        body.banner_url.as_deref(),
+        body.banner_upload_b64.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let (avatar_url, avatar_blob, avatar_ct) = match parse_optional_image(
+        body.avatar_url.as_deref(),
+        body.avatar_upload_b64.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    let now = unix_now();
+    let creator = match verify_profile_auth(
+        &db,
+        &coll_id,
+        body.nonce.trim(),
+        &body.public_key_hex,
+        &body.signature_hex,
+        now,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let write = crate::db::CollectionProfileWrite {
+        description,
+        banner_url,
+        banner_blob,
+        banner_content_type: banner_ct,
+        avatar_url,
+        avatar_blob,
+        avatar_content_type: avatar_ct,
+        accent_color: accent,
+        website_url: website,
+        twitter_url: twitter,
+        discord_url: discord,
+        claimed_at: now,
+        claimed_by: creator,
+        updated_at: now,
+    };
+    if let Err(e) = db.save_collection_profile(&coll_id, &write) {
+        return db_err_resp("profile_update", e);
+    }
+    match db.get_collection_items(&coll_id, CollectionItemSort::PriceAsc, 1, 0) {
+        Ok(Some(detail)) => Json(detail.collection).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "collection not found"),
+        Err(e) => db_err_resp("profile_update", e),
+    }
+}
+
+async fn profile_reset(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ProfileAuthBody>,
+) -> Response {
+    let coll_id = match normalize_coll_id(&id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    let now = unix_now();
+    let creator = match verify_profile_auth(
+        &db,
+        &coll_id,
+        body.nonce.trim(),
+        &body.public_key_hex,
+        &body.signature_hex,
+        now,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = db.reset_collection_profile(&coll_id, &creator, now) {
+        return db_err_resp("profile_reset", e);
+    }
+    match db.get_collection_items(&coll_id, CollectionItemSort::PriceAsc, 1, 0) {
+        Ok(Some(detail)) => Json(detail.collection).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "collection not found"),
+        Err(e) => db_err_resp("profile_reset", e),
+    }
+}
+
+async fn profile_media(
+    State(st): State<AppState>,
+    Path((id, kind)): Path<(String, String)>,
+) -> Response {
+    let coll_id = match normalize_coll_id(&id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if kind != "banner" && kind != "avatar" {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "media kind must be banner or avatar",
+        );
+    }
+    let blob = {
+        let Ok(db) = st.db.lock() else {
+            return lock_err_resp();
+        };
+        match db.profile_media_blob(&coll_id, &kind) {
+            Ok(v) => v,
+            Err(e) => return db_err_resp("profile_media", e),
+        }
+    };
+    if let Some((bytes, ctype)) = blob {
+        return serve_profile_image(&bytes, &ctype);
+    }
+    let stored = {
+        let Ok(db) = st.db.lock() else {
+            return lock_err_resp();
+        };
+        match db.profile_media_url(&coll_id, &kind) {
+            Ok(v) => v,
+            Err(e) => return db_err_resp("profile_media", e),
+        }
+    };
+    let Some(url) = stored else {
+        return err_resp(StatusCode::NOT_FOUND, "media not found");
+    };
+    let fetch_url = if url.starts_with("ipfs://") {
+        match ipfs_to_http(&st.ipfs_gateway, &url) {
+            Ok(u) => u,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        }
+    } else if url.starts_with("https://") {
+        url
+    } else {
+        return err_resp(StatusCode::NOT_FOUND, "media not found");
+    };
+    match fetch_bytes(&fetch_url, crate::profile::MAX_IMAGE_BYTES).await {
+        Ok(bytes) => match crate::profile::image_content_type(&bytes) {
+            Ok(ctype) => serve_profile_image(&bytes, ctype),
+            Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+        },
+        Err(_) => err_resp(StatusCode::BAD_GATEWAY, "failed to fetch collection media"),
+    }
+}
+
+fn serve_profile_image(bytes: &[u8], content_type: &str) -> Response {
+    let ctype = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    (
+        [
+            (header::CONTENT_TYPE, ctype),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            ),
+        ],
+        bytes.to_vec(),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2423,6 +2817,342 @@ mod tests {
         assert!(bad.is_ok());
         if let Ok(r) = bad {
             assert_eq!(r.status(), 400);
+        }
+
+        server.abort();
+    }
+
+    async fn spawn_app(
+        db: Db,
+    ) -> Option<(String, tokio::task::JoinHandle<()>, crate::db::SharedDb)> {
+        let shared = Arc::new(Mutex::new(db));
+        let state = AppState {
+            db: Arc::clone(&shared),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let addr = listener.local_addr().ok()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Some((format!("http://{addr}"), server, shared))
+    }
+
+    #[tokio::test]
+    async fn collections_list_is_sorted_by_volume_desc() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let Some((base, server, _)) = spawn_app(db).await else {
+            return;
+        };
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{base}/api/v1/collections"))
+            .send()
+            .await
+            .ok();
+        let Some(r) = resp else {
+            server.abort();
+            return;
+        };
+        assert_eq!(r.status(), 200);
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        let arr = body.as_array().cloned().unwrap_or_default();
+        let volumes: Vec<u128> = arr
+            .iter()
+            .filter_map(|c| c.get("volume_base").and_then(|v| v.as_str()))
+            .filter_map(|s| s.parse::<u128>().ok())
+            .collect();
+        assert!(volumes.len() >= 4, "{body}");
+        for pair in volumes.windows(2) {
+            if let [a, b] = pair {
+                assert!(a >= b, "volumes not descending: {volumes:?}");
+            }
+        }
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(names.first().copied(), Some("Lattice Relics"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn imperial_collection_defaults_and_banner_are_served() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let Some((base, server, _)) = spawn_app(db).await else {
+            return;
+        };
+        let client = reqwest::Client::new();
+        let coll = crate::profile::IMPERIAL_DEMO_COLLECTION_ID;
+        let resp = client
+            .get(format!("{base}/api/v1/collections/{coll}"))
+            .send()
+            .await
+            .ok();
+        let Some(r) = resp else {
+            server.abort();
+            return;
+        };
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        assert_eq!(
+            body.pointer("/collection/description")
+                .and_then(|v| v.as_str()),
+            Some(crate::profile::IMPERIAL_BIO)
+        );
+        assert_eq!(
+            body.pointer("/collection/banner_url")
+                .and_then(|v| v.as_str()),
+            Some(crate::profile::IMPERIAL_BANNER_PATH)
+        );
+        let banner = client
+            .get(format!("{base}/brand/imperial-tesserae-banner.webp"))
+            .send()
+            .await
+            .ok();
+        if let Some(b) = banner {
+            assert_eq!(b.status(), 200);
+            assert_eq!(
+                b.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/webp")
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn creator_profile_challenge_claim_and_rejections() {
+        let kp = crate::sig::test_keys::TestKeypair::from_seed([11u8; 32]);
+        let other = crate::sig::test_keys::TestKeypair::from_seed([12u8; 32]);
+        let coll = "abababababababababababababababababababababababababababababababab";
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(
+            db.conn_insert_collection_for_test(coll, &kp.address_hex())
+                .is_ok()
+        );
+        let Some((base, server, shared)) = spawn_app(db).await else {
+            return;
+        };
+        let client = reqwest::Client::new();
+
+        let challenge = client
+            .post(format!(
+                "{base}/api/v1/collections/{coll}/profile/challenge"
+            ))
+            .send()
+            .await
+            .ok();
+        let Some(ch) = challenge else {
+            server.abort();
+            return;
+        };
+        assert_eq!(ch.status(), 200);
+        let ch_body: serde_json::Value = ch.json().await.unwrap_or_default();
+        let nonce = ch_body
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let message = ch_body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(message.contains(coll));
+        assert_eq!(
+            ch_body.get("sign_context").and_then(|v| v.as_str()),
+            Some("BBC/v1/wallet-message")
+        );
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let good_sig = hex::encode(kp.sign_wallet_message(message.as_bytes()));
+        let claim = client
+            .post(format!("{base}/api/v1/collections/{coll}/profile"))
+            .json(&serde_json::json!({
+                "nonce": nonce,
+                "public_key_hex": hex::encode(kp.public_key()),
+                "signature_hex": good_sig,
+                "description": "Custom creator bio",
+                "banner_upload_b64": png_b64,
+                "accent_color": "gold",
+                "website_url": "https://example.com/tesserae",
+                "twitter_url": "https://x.com/tesserae",
+                "discord_url": "https://discord.gg/tesserae"
+            }))
+            .send()
+            .await
+            .ok();
+        let Some(claimed) = claim else {
+            server.abort();
+            return;
+        };
+        assert_eq!(claimed.status(), 200, "claim should succeed");
+        let claimed_body: serde_json::Value = claimed.json().await.unwrap_or_default();
+        assert_eq!(
+            claimed_body.get("description").and_then(|v| v.as_str()),
+            Some("Custom creator bio")
+        );
+        assert_eq!(
+            claimed_body.get("claimed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            claimed_body.get("accent_color").and_then(|v| v.as_str()),
+            Some("#c9a227")
+        );
+
+        let media = client
+            .get(format!("{base}/api/v1/collections/{coll}/media/banner"))
+            .send()
+            .await
+            .ok();
+        if let Some(m) = media {
+            assert_eq!(m.status(), 200);
+            assert_eq!(
+                m.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
+            assert_eq!(
+                m.headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+        }
+
+        let replay = client
+            .post(format!("{base}/api/v1/collections/{coll}/profile"))
+            .json(&serde_json::json!({
+                "nonce": nonce,
+                "public_key_hex": hex::encode(kp.public_key()),
+                "signature_hex": good_sig,
+                "description": "replay"
+            }))
+            .send()
+            .await
+            .ok();
+        if let Some(r) = replay {
+            assert_eq!(r.status(), 401);
+        }
+
+        let ch2 = client
+            .post(format!(
+                "{base}/api/v1/collections/{coll}/profile/challenge"
+            ))
+            .send()
+            .await
+            .ok();
+        if let Some(c2) = ch2 {
+            let body2: serde_json::Value = c2.json().await.unwrap_or_default();
+            let nonce2 = body2.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+            let message2 = body2.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let wrong = client
+                .post(format!("{base}/api/v1/collections/{coll}/profile"))
+                .json(&serde_json::json!({
+                    "nonce": nonce2,
+                    "public_key_hex": hex::encode(other.public_key()),
+                    "signature_hex": hex::encode(other.sign_wallet_message(message2.as_bytes())),
+                    "description": "nope"
+                }))
+                .send()
+                .await
+                .ok();
+            if let Some(w) = wrong {
+                assert_eq!(w.status(), 401);
+            }
+            let bad_sig = client
+                .post(format!("{base}/api/v1/collections/{coll}/profile"))
+                .json(&serde_json::json!({
+                    "nonce": nonce2,
+                    "public_key_hex": hex::encode(kp.public_key()),
+                    "signature_hex": hex::encode(kp.sign_wallet_message(b"different-message")),
+                    "description": "nope"
+                }))
+                .send()
+                .await
+                .ok();
+            if let Some(b) = bad_sig {
+                assert_eq!(b.status(), 401);
+            }
+        }
+
+        let ch3 = client
+            .post(format!(
+                "{base}/api/v1/collections/{coll}/profile/challenge"
+            ))
+            .send()
+            .await
+            .ok();
+        if let Some(c3) = ch3 {
+            let body3: serde_json::Value = c3.json().await.unwrap_or_default();
+            let nonce3 = body3
+                .get("nonce")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Ok(db) = shared.lock() {
+                let _ = db.expire_profile_challenge_for_test(&nonce3);
+            }
+            let message3 = body3.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let expired = client
+                .post(format!("{base}/api/v1/collections/{coll}/profile"))
+                .json(&serde_json::json!({
+                    "nonce": nonce3,
+                    "public_key_hex": hex::encode(kp.public_key()),
+                    "signature_hex": hex::encode(kp.sign_wallet_message(message3.as_bytes())),
+                    "description": "late"
+                }))
+                .send()
+                .await
+                .ok();
+            if let Some(e) = expired {
+                assert_eq!(e.status(), 401);
+            }
+        }
+
+        let bad_color = client
+            .post(format!(
+                "{base}/api/v1/collections/{coll}/profile/challenge"
+            ))
+            .send()
+            .await
+            .ok();
+        if let Some(c4) = bad_color {
+            let body4: serde_json::Value = c4.json().await.unwrap_or_default();
+            let nonce4 = body4.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+            let message4 = body4.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let rejected = client
+                .post(format!("{base}/api/v1/collections/{coll}/profile"))
+                .json(&serde_json::json!({
+                    "nonce": nonce4,
+                    "public_key_hex": hex::encode(kp.public_key()),
+                    "signature_hex": hex::encode(kp.sign_wallet_message(message4.as_bytes())),
+                    "accent_color": "red; background:url(x)",
+                    "website_url": "http://example.com"
+                }))
+                .send()
+                .await
+                .ok();
+            if let Some(r) = rejected {
+                assert_eq!(r.status(), 400);
+            }
         }
 
         server.abort();

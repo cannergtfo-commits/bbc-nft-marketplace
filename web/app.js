@@ -8,6 +8,7 @@ const state = {
   auctions: [],
   activity: [],
   walletAddress: localStorage.getItem("bbc_wallet_addr") || "",
+  walletPublicKey: localStorage.getItem("bbc_wallet_pubkey") || "",
   searchQuery: "",
   mintStatus: null,
   items: [],
@@ -321,6 +322,8 @@ function openModal(title, html) {
 function closeModal() {
   cancelBridgeConnect();
   document.getElementById("modal-backdrop").classList.add("hidden");
+  const card = document.querySelector("#modal-backdrop .modal-card");
+  if (card) card.classList.remove("wide");
 }
 
 function showTxPayloadModal(title, encoded, opts = {}) {
@@ -700,6 +703,8 @@ async function disconnectWallet() {
   localStorage.removeItem("bbc_wallet_addr");
   localStorage.removeItem("bbc_wallet_mode");
   localStorage.removeItem("bbc_wallet_chain_id");
+  localStorage.removeItem("bbc_wallet_pubkey");
+  state.walletPublicKey = "";
   updateWalletButton();
   refreshProfileIfOpen();
   const p = extensionProvider();
@@ -857,9 +862,11 @@ function attachExtensionListeners(provider) {
 function clearExtensionSession(reason) {
   detachExtensionListeners();
   state.walletAddress = "";
+  state.walletPublicKey = "";
   localStorage.removeItem("bbc_wallet_addr");
   localStorage.removeItem("bbc_wallet_mode");
   localStorage.removeItem("bbc_wallet_chain_id");
+  localStorage.removeItem("bbc_wallet_pubkey");
   updateWalletButton();
   refreshProfileIfOpen();
   if (reason) extSetStatus("ext-status", reason, "");
@@ -891,6 +898,10 @@ async function connectBlazarExtension() {
     localStorage.setItem("bbc_wallet_addr", address);
     localStorage.setItem("bbc_wallet_mode", "extension");
     localStorage.setItem("bbc_wallet_chain_id", String(BBC_MAINNET_CHAIN_ID));
+    const pk = acct && typeof acct.publicKeyHex === "string" ? acct.publicKeyHex.trim() : "";
+    state.walletPublicKey = pk;
+    if (pk) localStorage.setItem("bbc_wallet_pubkey", pk);
+    else localStorage.removeItem("bbc_wallet_pubkey");
     attachExtensionListeners(p);
     updateWalletButton();
     closeModal();
@@ -1228,13 +1239,79 @@ function bindCardClicks(root) {
   });
 }
 
+const IMPERIAL_COLLECTION_ID = "1aa54c873079ad8771293c30d86fa745cca49a054bc121f0bf085603660f4cfd";
+const IMPERIAL_DEMO_COLLECTION_ID = "5555555555555555555555555555555555555555555555555555555555555555";
+const ACCENT_PRESETS = [
+  ["default", "#2081e2"],
+  ["gold", "#c9a227"],
+  ["lapis", "#1b4f9c"],
+  ["crimson", "#9b2335"],
+  ["emerald", "#1b8f5a"],
+  ["violet", "#6d4aff"],
+];
+
+function volumeBaseUnits(c) {
+  try {
+    return BigInt(String((c && c.volume_base) || "0"));
+  } catch (e) {
+    return 0n;
+  }
+}
+
+function compareCollectionsByVolume(a, b) {
+  const vb = volumeBaseUnits(b);
+  const va = volumeBaseUnits(a);
+  if (vb > va) return 1;
+  if (vb < va) return -1;
+  const items = Number(b.items_count || 0) - Number(a.items_count || 0);
+  if (items) return items;
+  const height = Number(a.created_height || 0) - Number(b.created_height || 0);
+  if (height) return height;
+  return String(a.id || "").localeCompare(String(b.id || ""));
+}
+
+function isImperialCollection(c) {
+  if (!c) return false;
+  if (c.imperial === true) return true;
+  const id = String(c.id || "").toLowerCase();
+  if (id === IMPERIAL_COLLECTION_ID || id === IMPERIAL_DEMO_COLLECTION_ID) return true;
+  const mintId = state.mintStatus && state.mintStatus.collection_id
+    ? String(state.mintStatus.collection_id).toLowerCase()
+    : "";
+  return Boolean(mintId && mintId === id);
+}
+
+function safeAccent(color) {
+  const s = String(color || "").trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : "";
+}
+
+function walletMatchesCreator(creator) {
+  return walletOwns(creator);
+}
+
+function extensionCanSignMessages() {
+  const p = extensionProvider();
+  return Boolean(p && typeof p.signMessage === "function");
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read image file"));
+    reader.readAsDataURL(file);
+  });
+}
+
 async function renderExplore() {
   setActiveNav("explore");
   const app = document.getElementById("app");
   const q = state.searchQuery.toLowerCase();
-  const filteredColls = state.collections.filter(
-    (c) => !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
-  );
+  const filteredColls = state.collections
+    .filter((c) => !q || c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q))
+    .slice()
+    .sort(compareCollectionsByVolume);
   const filteredListings = state.listings.filter(
     (l) => !q || l.item_name.toLowerCase().includes(q) || l.coll_name.toLowerCase().includes(q)
   );
@@ -1558,20 +1635,56 @@ async function renderCollection(collId) {
     bindCardClicks(grid);
   }
 
+  const imperial = isImperialCollection(c);
+  const mint = state.mintStatus || {};
+  const mintMatches = imperial && (!mint.collection_id || String(mint.collection_id).toLowerCase() === String(c.id).toLowerCase() || String(c.id).toLowerCase() === IMPERIAL_DEMO_COLLECTION_ID);
+  const accent = safeAccent(c.accent_color);
+  const bannerUrl = String(c.banner_url || "");
+  const avatarUrl = String(c.avatar_url || "");
+  const bannerClass = "coll-banner" +
+    (bannerUrl ? " has-banner" : "") +
+    (avatarUrl ? " has-avatar" : "") +
+    (imperial ? " imperial" : "") +
+    (accent ? " themed" : "");
+  const bannerStyle = (bannerUrl ? "background-image:url('" + esc(bannerUrl) + "');" : "") +
+    (accent ? "--coll-accent:" + accent + ";" : "");
+  const royaltyPct = (Number(c.enforced_royalty_bps || 0) / 100).toFixed(0);
+  const mintedCount = mintMatches ? Number(mint.minted || 0) : 0;
+  const maxSupply = mintMatches ? Number(mint.max_supply || 333) : 333;
+  const creatorMatch = walletMatchesCreator(c.creator);
+  const claimLabel = c.claimed
+    ? (creatorMatch ? "Customize Page" : "Are you the creator? Claim page")
+    : (creatorMatch ? "Claim & Customize" : "Are you the creator? Claim page");
+  const claimBtnClass = creatorMatch ? "btn-primary" : "coll-claim-link";
+
   app.innerHTML =
-    '<div class="coll-banner">' +
-    '<div class="coll-banner-art"></div>' +
+    '<div class="' + bannerClass + '"' + (accent ? ' style="--coll-accent:' + accent + '"' : "") + ">" +
+    '<div class="coll-banner-art"' + (bannerUrl ? ' style="' + bannerStyle + '"' : "") + ">" +
+    (avatarUrl ? '<img class="coll-banner-avatar" src="' + esc(avatarUrl) + '" alt="" />' : "") +
+    "</div>" +
     '<div class="coll-banner-body">' +
     "<div>" +
-    '<h1 style="margin:0 0 6px">' + esc(c.name) + "</h1>" +
+    '<h1 style="margin:0 0 6px">' + esc(c.name) +
+    (c.claimed ? ' <span class="pill ok">Verified Creator</span>' : "") +
+    "</h1>" +
     '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
     '<button class="coll-id-pill mono" id="copy-coll-id" title="Copy Collection ID">ID: ' + esc(shortHex(c.id)) + " ⧉</button>" +
     '<span class="pill">Creator: ' + esc(shortHex(c.creator)) + "</span>" +
-    '<span class="pill ok">Enforced Royalty: ' + esc((c.enforced_royalty_bps / 100).toFixed(2)) + "%</span>" +
+    (imperial
+      ? '<span class="pill accent">333 Supply</span>' +
+        '<span class="pill accent">12 Mythic 1/1 Roman Gods</span>' +
+        '<span class="pill accent" id="imperial-minted-pill">Minted ' + esc(mintedCount) + " / " + esc(maxSupply) + "</span>" +
+        '<span class="pill accent">' + esc(royaltyPct) + "% Royalty</span>"
+      : '<span class="pill ok">Enforced Royalty: ' + esc((c.enforced_royalty_bps / 100).toFixed(2)) + "%</span>") +
     "</div>" +
     '<p style="margin:0;color:var(--text-muted);max-width:65ch">' + esc(c.description) + "</p>" +
+    collectionSocialsHtml(c) +
     '<div class="offer-toolbar" style="margin-top:12px">' +
+    (imperial && mint.sale_active
+      ? '<a class="btn-primary" href="#mint">Mint for 1 BBC</a>'
+      : "") +
     '<button class="btn-primary" id="btn-make-coll-offer">Make Collection Offer</button>' +
+    '<button class="' + claimBtnClass + '" id="btn-claim-coll">' + esc(claimLabel) + "</button>" +
     "</div>" +
     "</div>" +
     '<div class="coll-stats">' +
@@ -1609,6 +1722,15 @@ async function renderCollection(collId) {
     navigator.clipboard.writeText(c.id);
     document.getElementById("copy-coll-id").textContent = "Copied ID!";
   };
+  const claimBtn = document.getElementById("btn-claim-coll");
+  if (claimBtn) claimBtn.onclick = () => openCollectionProfileEditor(c);
+  if (imperial) {
+    apiGet("/api/v1/mint/status").then((status) => {
+      state.mintStatus = status;
+      const pill = document.getElementById("imperial-minted-pill");
+      if (pill) pill.textContent = "Minted " + String(status.minted || 0) + " / " + String(status.max_supply || 333);
+    }).catch(() => {});
+  }
   bindCollectionOfferActions(c, data.collection_offers || [], allItems);
   document.querySelectorAll('input[name="f-status"], #f-max-bbc, #f-trait').forEach((el) => {
     el.addEventListener("input", drawItems);
@@ -1629,6 +1751,228 @@ async function renderCollection(collId) {
   }
   bindArtFallbacks(app);
   drawItems();
+}
+
+function collectionSocialsHtml(c) {
+  const links = [];
+  if (c.website_url) links.push('<a href="' + esc(c.website_url) + '" target="_blank" rel="noopener noreferrer">Website</a>');
+  if (c.twitter_url) links.push('<a href="' + esc(c.twitter_url) + '" target="_blank" rel="noopener noreferrer">X</a>');
+  if (c.discord_url) links.push('<a href="' + esc(c.discord_url) + '" target="_blank" rel="noopener noreferrer">Discord</a>');
+  return links.length ? '<div class="coll-socials">' + links.join("") + "</div>" : "";
+}
+
+function openCollectionProfileEditor(c) {
+  const card = document.querySelector("#modal-backdrop .modal-card");
+  if (card) card.classList.add("wide");
+  const canWalletSign = extensionCanSignMessages() && walletMode() === "extension";
+  openModal(
+    c.claimed ? "Customize Collection Page" : "Claim & Customize",
+    '<div class="profile-editor">' +
+      '<div class="profile-preview" id="profile-preview">' +
+        '<div class="profile-preview-art" id="profile-preview-art">' +
+          (c.avatar_url ? '<img class="avatar" id="profile-preview-avatar" src="' + esc(c.avatar_url) + '" alt="" />' : '<img class="avatar hidden" id="profile-preview-avatar" alt="" />') +
+        "</div>" +
+        '<div class="profile-preview-body">' +
+          "<strong>" + esc(c.name) + "</strong>" +
+          '<p id="profile-preview-bio" style="margin:6px 0 0;color:var(--text-muted)">' + esc(c.description || "") + "</p>" +
+        "</div>" +
+      "</div>" +
+      '<div class="field"><label>Bio</label><textarea id="pf-bio" rows="4" maxlength="1000">' + esc(c.description || "") + "</textarea></div>" +
+      '<div class="field"><label>Banner image upload (PNG/JPEG/WebP, max 3 MB)</label><input id="pf-banner-file" type="file" accept="image/png,image/jpeg,image/webp" /></div>' +
+      '<div class="field"><label>Or banner URL (https:// or ipfs://)</label><input id="pf-banner-url" placeholder="https://..." /></div>' +
+      '<div class="field"><label>Avatar upload (optional square icon)</label><input id="pf-avatar-file" type="file" accept="image/png,image/jpeg,image/webp" /></div>' +
+      '<div class="field"><label>Or avatar URL (https:// or ipfs://)</label><input id="pf-avatar-url" placeholder="https://..." /></div>' +
+      '<div class="field"><label>Accent color</label><select id="pf-accent">' +
+        ACCENT_PRESETS.map((p) => '<option value="' + p[0] + '">' + p[0] + "</option>").join("") +
+        '<option value="custom">custom #RRGGBB</option>' +
+      "</select></div>" +
+      '<div class="field"><label>Custom hex</label><input id="pf-accent-hex" placeholder="#c9a227" value="' + esc(c.accent_color || "") + '" /></div>' +
+      '<div class="field"><label>Website (https://)</label><input id="pf-website" value="' + esc(c.website_url || "") + '" /></div>' +
+      '<div class="field"><label>X / Twitter (https://)</label><input id="pf-twitter" value="' + esc(c.twitter_url || "") + '" /></div>' +
+      '<div class="field"><label>Discord (https://)</label><input id="pf-discord" value="' + esc(c.discord_url || "") + '" /></div>' +
+      '<p style="margin:0;color:var(--text-muted);font-size:0.86rem">Only the on-chain collection creator can save changes. A fresh ML-DSA-65 signature over a server challenge is required.</p>' +
+      (canWalletSign
+        ? '<button class="btn-primary" id="pf-sign-wallet">Sign with Blazar Wallet &amp; Save</button>'
+        : '<p style="margin:0;color:var(--text-muted);font-size:0.86rem">Blazar Wallet message signing is not available in this connection mode. Request a challenge, sign the exact message with context <code>BBC/v1/wallet-message</code>, then paste the public key and signature.</p>') +
+      '<button class="btn-secondary" id="pf-make-challenge">Show challenge for manual / CLI signing</button>' +
+      '<pre class="code-block hidden" id="pf-challenge-msg"></pre>' +
+      '<div class="field"><label>Creator public key (hex)</label><input id="pf-pubkey" class="mono" value="' + esc(state.walletPublicKey || "") + '" /></div>' +
+      '<div class="field"><label>Signature (hex)</label><input id="pf-sig" class="mono" /></div>' +
+      '<div class="offer-toolbar">' +
+        '<button class="btn-primary" id="pf-save-manual">Verify signature &amp; Save</button>' +
+        '<button class="btn-secondary" id="pf-reset">Reset to default</button>' +
+      "</div>" +
+      '<p id="pf-status" class="wallet-status" role="status"></p>' +
+    "</div>"
+  );
+  bindCollectionProfileEditor(c);
+}
+
+function setProfileStatus(text, kind) {
+  const el = document.getElementById("pf-status");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "wallet-status" + (kind ? " " + kind : "");
+}
+
+function bindCollectionProfileEditor(c) {
+  const previewArt = document.getElementById("profile-preview-art");
+  const previewBio = document.getElementById("profile-preview-bio");
+  const previewAvatar = document.getElementById("profile-preview-avatar");
+  if (c.banner_url && previewArt) previewArt.style.backgroundImage = "url('" + c.banner_url + "')";
+  const bio = document.getElementById("pf-bio");
+  if (bio && previewBio) {
+    bio.addEventListener("input", () => {
+      previewBio.textContent = bio.value;
+    });
+  }
+  const accentHex = document.getElementById("pf-accent-hex");
+  const applyAccent = () => {
+    const hex = safeAccent(accentHex && accentHex.value);
+    const preview = document.getElementById("profile-preview");
+    if (preview && hex) preview.style.borderColor = hex;
+  };
+  if (accentHex) accentHex.addEventListener("input", applyAccent);
+  const bannerFile = document.getElementById("pf-banner-file");
+  if (bannerFile) {
+    bannerFile.onchange = () => {
+      const file = bannerFile.files && bannerFile.files[0];
+      if (!file || !previewArt) return;
+      previewArt.style.backgroundImage = "url('" + URL.createObjectURL(file) + "')";
+    };
+  }
+  const avatarFile = document.getElementById("pf-avatar-file");
+  if (avatarFile) {
+    avatarFile.onchange = () => {
+      const file = avatarFile.files && avatarFile.files[0];
+      if (!file || !previewAvatar) return;
+      previewAvatar.src = URL.createObjectURL(file);
+      previewAvatar.classList.remove("hidden");
+    };
+  }
+
+  let challenge = null;
+  async function ensureChallenge() {
+    challenge = await apiPost("/api/v1/collections/" + encodeURIComponent(c.id) + "/profile/challenge", {});
+    const pre = document.getElementById("pf-challenge-msg");
+    if (pre) {
+      pre.classList.remove("hidden");
+      pre.textContent = challenge.message + "\nSign with ML-DSA-65 context: " + (challenge.sign_context || "BBC/v1/wallet-message");
+    }
+    return challenge;
+  }
+
+  async function collectProfilePayload(nonce, publicKeyHex, signatureHex) {
+    const bannerFileEl = document.getElementById("pf-banner-file");
+    const avatarFileEl = document.getElementById("pf-avatar-file");
+    const bannerUpload = bannerFileEl && bannerFileEl.files && bannerFileEl.files[0];
+    const avatarUpload = avatarFileEl && avatarFileEl.files && avatarFileEl.files[0];
+    if (bannerUpload && bannerUpload.size > 3 * 1024 * 1024) throw new Error("Banner image exceeds 3 MB");
+    if (avatarUpload && avatarUpload.size > 3 * 1024 * 1024) throw new Error("Avatar image exceeds 3 MB");
+    const accentSelect = document.getElementById("pf-accent");
+    const customHex = (document.getElementById("pf-accent-hex") || {}).value || "";
+    const accent = accentSelect && accentSelect.value === "custom" ? customHex : ((accentSelect && accentSelect.value) || customHex);
+    return {
+      nonce,
+      public_key_hex: publicKeyHex,
+      signature_hex: signatureHex,
+      description: (document.getElementById("pf-bio") || {}).value || "",
+      banner_url: (document.getElementById("pf-banner-url") || {}).value || "",
+      banner_upload_b64: bannerUpload ? await fileToBase64(bannerUpload) : "",
+      avatar_url: (document.getElementById("pf-avatar-url") || {}).value || "",
+      avatar_upload_b64: avatarUpload ? await fileToBase64(avatarUpload) : "",
+      accent_color: accent,
+      website_url: (document.getElementById("pf-website") || {}).value || "",
+      twitter_url: (document.getElementById("pf-twitter") || {}).value || "",
+      discord_url: (document.getElementById("pf-discord") || {}).value || "",
+    };
+  }
+
+  async function saveWithSignature(publicKeyHex, signatureHex, nonce) {
+    const payload = await collectProfilePayload(nonce, publicKeyHex, signatureHex);
+    await apiPost("/api/v1/collections/" + encodeURIComponent(c.id) + "/profile", payload);
+    closeModal();
+    const card = document.querySelector("#modal-backdrop .modal-card");
+    if (card) card.classList.remove("wide");
+    await renderCollection(c.id);
+  }
+
+  const challengeBtn = document.getElementById("pf-make-challenge");
+  if (challengeBtn) {
+    challengeBtn.onclick = async () => {
+      try {
+        await ensureChallenge();
+        setProfileStatus("Challenge ready. Sign the exact message, then paste the signature.", "ok");
+      } catch (err) {
+        setProfileStatus(err.message, "error");
+      }
+    };
+  }
+
+  const walletBtn = document.getElementById("pf-sign-wallet");
+  if (walletBtn) {
+    walletBtn.onclick = async () => {
+      const p = extensionProvider();
+      if (!p || typeof p.signMessage !== "function") {
+        setProfileStatus("Blazar Wallet message signing is not available.", "error");
+        return;
+      }
+      try {
+        setProfileStatus("Requesting challenge…", "waiting");
+        const ch = await ensureChallenge();
+        setProfileStatus("Approve the signature in Blazar Wallet…", "waiting");
+        const signed = await p.signMessage(ch.message);
+        const pk = (signed && signed.publicKeyHex) || state.walletPublicKey;
+        const sig = signed && signed.signatureHex;
+        if (!pk || !sig) throw new Error("Wallet did not return a public key and signature.");
+        await saveWithSignature(pk, sig, ch.nonce);
+      } catch (err) {
+        setProfileStatus(err.message || "Save failed", "error");
+      }
+    };
+  }
+
+  const saveBtn = document.getElementById("pf-save-manual");
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      try {
+        const ch = challenge || (await ensureChallenge());
+        const pk = ((document.getElementById("pf-pubkey") || {}).value || "").trim();
+        const sig = ((document.getElementById("pf-sig") || {}).value || "").trim();
+        if (!pk || !sig) throw new Error("Paste the creator public key and signature.");
+        await saveWithSignature(pk, sig, ch.nonce);
+      } catch (err) {
+        setProfileStatus(err.message || "Save failed", "error");
+      }
+    };
+  }
+
+  const resetBtn = document.getElementById("pf-reset");
+  if (resetBtn) {
+    resetBtn.onclick = async () => {
+      try {
+        const ch = challenge || (await ensureChallenge());
+        let pk = ((document.getElementById("pf-pubkey") || {}).value || "").trim();
+        let sig = ((document.getElementById("pf-sig") || {}).value || "").trim();
+        const p = extensionProvider();
+        if ((!pk || !sig) && p && typeof p.signMessage === "function" && walletMode() === "extension") {
+          const signed = await p.signMessage(ch.message);
+          pk = (signed && signed.publicKeyHex) || pk;
+          sig = (signed && signed.signatureHex) || sig;
+        }
+        if (!pk || !sig) throw new Error("Sign the challenge before resetting.");
+        await apiPost("/api/v1/collections/" + encodeURIComponent(c.id) + "/profile/reset", {
+          nonce: ch.nonce,
+          public_key_hex: pk,
+          signature_hex: sig,
+        });
+        closeModal();
+        await renderCollection(c.id);
+      } catch (err) {
+        setProfileStatus(err.message || "Reset failed", "error");
+      }
+    };
+  }
 }
 
 async function renderItem(collId, itemId) {

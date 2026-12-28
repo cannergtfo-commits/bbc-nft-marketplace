@@ -6,7 +6,9 @@ mod codec;
 mod db;
 mod ipfs;
 mod native;
+mod profile;
 mod rpc;
+mod sig;
 
 use crate::api::{AppState, build_router};
 use crate::db::Db;
