@@ -1,0 +1,666 @@
+"use strict";
+
+(function () {
+  const ONE = 10n ** 18n;
+  const MAX_TX = 100n * ONE;
+  const POLL_MS = 15000;
+
+  const ui = {
+    cfg: null,
+    status: null,
+    baseAccount: "",
+    bbcAccount: "",
+    locks: [],
+    burns: [],
+    pollTimer: null,
+    lastError: "",
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function bbcText(base) {
+    try {
+      const v = BigInt(String(base));
+      const whole = v / ONE;
+      const frac = (v % ONE).toString().padStart(18, "0").replace(/0+$/, "");
+      return frac ? whole.toString() + "." + frac : whole.toString();
+    } catch (e) {
+      return String(base || "0");
+    }
+  }
+
+  function parseBbcAmount(text) {
+    const raw = String(text || "").trim();
+    if (!/^\d+(\.\d{1,18})?$/.test(raw)) throw new Error("Enter an amount in BBC with up to 18 decimals.");
+    const [w, f = ""] = raw.split(".");
+    return BigInt(w) * ONE + BigInt((f + "0".repeat(18)).slice(0, 18));
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
+  }
+
+  async function apiPost(path, payload) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
+  }
+
+  async function baseRpc(method, params) {
+    const body = await apiPost("/api/v1/bridge/base-rpc", { method, params: params || [] });
+    if (body.error) throw new Error(body.error.message || "Base RPC error");
+    return body.result;
+  }
+
+  async function ethCall(dataHex) {
+    const token = ui.cfg.base.token;
+    return baseRpc("eth_call", [{ to: token, data: dataHex }, "latest"]);
+  }
+
+  function decodeBool(hex) {
+    return BigInt(hex || "0x0") !== 0n;
+  }
+
+  function decodeUint(hex) {
+    return BigInt(hex || "0x0");
+  }
+
+  function explorerTx(txid) {
+    const base = (ui.cfg && ui.cfg.explorerBaseUrl) || "https://explorer.blazarforce.net";
+    const id = String(txid || "").replace(/^0x/, "");
+    return base.replace(/\/$/, "") + "/#/tx/" + encodeURIComponent(id);
+  }
+
+  function installMockWallets() {
+    if (!ui.cfg || !ui.cfg.mock) return;
+    if (!window.ethereum) {
+      const mockEth = {
+        isMock: true,
+        request: async ({ method, params }) => {
+          if (method === "eth_requestAccounts" || method === "eth_accounts") {
+            return ["0x2222222222222222222222222222222222222222"];
+          }
+          if (method === "eth_chainId") return "0x14a34";
+          if (method === "wallet_switchEthereumChain") return null;
+          if (method === "eth_sendTransaction") {
+            const tx = (params && params[0]) || {};
+            const data = String(tx.data || "");
+            if (data.startsWith("0x" + window.BridgeCrypto.bytesToHex(window.BridgeCrypto.selector("burnToBBC(bytes32,uint256)")))) {
+              const bbcTo = "0x" + data.slice(10, 74);
+              const amount = BigInt("0x" + data.slice(74, 138)).toString();
+              const rec = await apiPost("/api/v1/bridge/mock/burn", {
+                from: tx.from,
+                bbc_to: bbcTo,
+                amount,
+              });
+              return rec.txHash;
+            }
+            if (data.startsWith("0x" + window.BridgeCrypto.bytesToHex(window.BridgeCrypto.selector("claim(bytes32,uint32,uint64,address,uint256,bytes[])")))) {
+              const lockNonce = BigInt("0x" + data.slice(10 + 64 + 64, 10 + 64 + 64 + 64)).toString();
+              const rec = await apiPost("/api/v1/bridge/mock/claim", { lock_nonce: lockNonce });
+              return rec.txHash;
+            }
+            throw new Error("Mock wallet cannot send this transaction.");
+          }
+          throw new Error("Unsupported mock method " + method);
+        },
+      };
+      window.ethereum = mockEth;
+    }
+    if (!window.blazar) {
+      window.blazar = {
+        isBlazar: true,
+        version: "mock",
+        connect: async () => ({
+          address: "bbc1qrcgwaf4skmthcj3yp5u3prmz9tmyyt6z4m0zh2rn9pm8l6augv4suhrq46",
+          publicKeyHex: null,
+          chainId: 3149922305,
+          network: "mainnet",
+        }),
+        isConnected: async () => true,
+        getAccount: async () => ({
+          address: "bbc1qrcgwaf4skmthcj3yp5u3prmz9tmyyt6z4m0zh2rn9pm8l6augv4suhrq46",
+          publicKeyHex: null,
+          locked: false,
+        }),
+        signAndSendTransaction: async (tx) => {
+          const rec = await apiPost("/api/v1/bridge/mock/lock", {
+            to: ui.baseAccount || "0x2222222222222222222222222222222222222222",
+            amount: String(tx.valueBase || "0"),
+          });
+          return { txid: rec.txid, simulation: rec.simulation };
+        },
+      };
+    }
+  }
+
+  async function connectBase() {
+    installMockWallets();
+    if (!window.ethereum || typeof window.ethereum.request !== "function") {
+      throw new Error("No Base wallet found. Install MetaMask or Coinbase Wallet.");
+    }
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    const chainId = await window.ethereum.request({ method: "eth_chainId" });
+    const want = "0x" + Number(ui.cfg.base.chainId).toString(16);
+    if (String(chainId).toLowerCase() !== want && !ui.cfg.mock) {
+      try {
+        await window.ethereum.request({
+          method: "wallet_switchEthereumChain",
+          params: [{ chainId: want }],
+        });
+      } catch (e) {
+        throw new Error("Switch the Base wallet to chain " + ui.cfg.base.chainId + " (Base Sepolia).");
+      }
+    }
+    ui.baseAccount = String((accounts && accounts[0]) || "").toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(ui.baseAccount)) throw new Error("Base wallet returned an invalid account.");
+    sessionStorage.setItem("bbc_bridge_base", ui.baseAccount);
+  }
+
+  async function connectBbc() {
+    installMockWallets();
+    const p = window.blazar;
+    if (!p || p.isBlazar !== true || typeof p.connect !== "function") {
+      if (window.state && window.state.walletAddress) {
+        ui.bbcAccount = window.state.walletAddress;
+        return;
+      }
+      throw new Error("Connect Blazar Wallet (extension) to use a BBC address.");
+    }
+    const acct = await p.connect();
+    ui.bbcAccount = String((acct && acct.address) || "").trim();
+    if (!ui.bbcAccount) throw new Error("Blazar Wallet did not return an address.");
+    sessionStorage.setItem("bbc_bridge_bbc", ui.bbcAccount);
+  }
+
+  async function readOnChainState() {
+    const C = window.BridgeCrypto;
+    const pausedHex = await ethCall("0x" + C.bytesToHex(C.encodeCall("paused()", [])));
+    const mintLimitHex = await ethCall("0x" + C.bytesToHex(C.encodeCall("DAILY_MINT_LIMIT()", [])));
+    const day = BigInt(Math.floor(Date.now() / 1000 / 86400));
+    const mintedHex = await ethCall(
+      "0x" + C.bytesToHex(C.concat ? C.encodeCall("mintedOnDay(uint256)", [day]) : C.encodeCall("mintedOnDay(uint256)", [day]))
+    );
+    const maxClaimHex = await ethCall("0x" + C.bytesToHex(C.encodeCall("MAX_CLAIM()", [])));
+    const maxBurnHex = await ethCall("0x" + C.bytesToHex(C.encodeCall("MAX_BURN()", [])));
+    const paused = decodeBool(pausedHex);
+    const mintLimit = decodeUint(mintLimitHex);
+    const minted = decodeUint(mintedHex);
+    const remainingClaim = mintLimit > minted ? mintLimit - minted : 0n;
+    return {
+      tokenPaused: paused,
+      mintLimit,
+      minted,
+      remainingClaim,
+      maxClaim: decodeUint(maxClaimHex),
+      maxBurn: decodeUint(maxBurnHex),
+    };
+  }
+
+  function statusPaused(status) {
+    const vault = status && status.data && status.data.contracts && status.data.contracts.vault;
+    const token = status && status.data && status.data.contracts && status.data.contracts.token;
+    return {
+      vault: vault ? vault.paused : null,
+      token: token ? token.paused : null,
+    };
+  }
+
+  function remainingFromStatus(status, direction) {
+    const d = status && status.data && status.data.bridges && status.data.bridges[direction];
+    if (!d || !d.daily || d.daily.remaining == null) return null;
+    try {
+      return BigInt(d.daily.remaining);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function blockReason(direction, amount, chain, status) {
+    if (amount <= 0n) return "Amount must be greater than zero.";
+    if (amount > MAX_TX) return "Amount exceeds the 100 BBC per-transaction cap.";
+    const pauses = statusPaused(status);
+    if (direction === "bbcToBase") {
+      if (chain.tokenPaused === true || pauses.vault === true) return "Bridge is paused. New claims and locks are blocked.";
+      if (chain.tokenPaused == null || pauses.vault == null) return "Pause state is unknown; refusing to proceed.";
+      if (chain.remainingClaim != null && amount > chain.remainingClaim) {
+        return "Amount exceeds the remaining daily claim allowance on the token.";
+      }
+    } else {
+      if (chain.tokenPaused === true || pauses.vault === true) return "Bridge is paused. Burns and releases are blocked.";
+      if (chain.tokenPaused == null || pauses.vault == null) return "Pause state is unknown; refusing to proceed.";
+      const left = remainingFromStatus(status, "baseToBbc");
+      if (left != null && amount > left) {
+        return "Amount exceeds the remaining daily release allowance on the vault. The burn can wait for the next day's release window.";
+      }
+    }
+    return "";
+  }
+
+  function setStatus(text, kind) {
+    const el = $("bridge-status");
+    if (!el) return;
+    el.textContent = text;
+    el.className = "wallet-status" + (kind ? " " + kind : "");
+  }
+
+  function limitsHtml(chain, status) {
+    const bbcToBase = remainingFromStatus(status, "bbcToBase");
+    const baseToBbc = remainingFromStatus(status, "baseToBbc");
+    const pauses = statusPaused(status);
+    return (
+      '<div class="stats-grid bridge-limits">' +
+      '<div class="stat-box"><div class="label">Per-tx cap</div><div class="val">100 BBC</div></div>' +
+      '<div class="stat-box"><div class="label">Daily cap</div><div class="val">1,000 BBC</div></div>' +
+      '<div class="stat-box"><div class="label">Claim allowance left</div><div class="val">' +
+      esc(bbcToBase == null ? bbcText(chain.remainingClaim) : bbcText(bbcToBase)) +
+      " BBC</div></div>" +
+      '<div class="stat-box"><div class="label">Release allowance left</div><div class="val">' +
+      esc(baseToBbc == null ? "unknown" : bbcText(baseToBbc)) +
+      " BBC</div></div>" +
+      "</div>" +
+      '<p class="wallet-help">Daily caps cover different directions: the BBC vault caps <strong>releases</strong> (Base → BBC), and the Base token caps <strong>claims</strong> (BBC → Base). A burn can succeed on Base and still wait for the next vault release window.</p>' +
+      '<div class="kv-row"><span>Token paused</span><span>' +
+      esc(chain.tokenPaused == null ? "unknown" : chain.tokenPaused ? "yes" : "no") +
+      "</span></div>" +
+      '<div class="kv-row"><span>Vault paused</span><span>' +
+      esc(pauses.vault == null ? "unknown" : pauses.vault ? "yes" : "no") +
+      "</span></div>"
+    );
+  }
+
+  function buyHtml() {
+    const buy = (ui.cfg && ui.cfg.buy) || {};
+    const dex = String(buy.dexUrl || "").trim();
+    const pool = String(buy.poolAddress || "").trim();
+    let extra = "<p>Buying wBBC on Base is coming soon. There is no wBBC liquidity pool on Base yet.</p>";
+    if (dex && /^https:\/\//.test(dex)) {
+      extra += '<p><a class="btn-secondary" href="' + esc(dex) + '" rel="noopener noreferrer">Open DEX</a></p>';
+    }
+    if (pool) extra += '<p class="mono">Pool: ' + esc(pool) + "</p>";
+    return '<div class="panel" id="bridge-buy"><h3>Buy BBC</h3>' + extra + "</div>";
+  }
+
+  function locksHtml() {
+    if (!ui.locks.length) return "<p class=\"wallet-help\">No locks yet.</p>";
+    return ui.locks
+      .map((l) => {
+        const conf = l.confirmations || {};
+        const tx = l.lock && l.lock.txHash;
+        return (
+          '<div class="bridge-track">' +
+          "<strong>Lock #" +
+          esc(l.lockNonce) +
+          "</strong> · " +
+          esc(bbcText(l.amount)) +
+          " BBC · " +
+          esc(l.state) +
+          "<div>Confirmations: " +
+          esc(conf.current) +
+          " / " +
+          esc(conf.required) +
+          "</div>" +
+          (tx ? '<div><a href="' + esc(explorerTx(tx)) + '">BBC lock tx</a></div>' : "") +
+          (l.state === "claimable"
+            ? '<button class="btn-primary" data-claim="' + esc(l.lockNonce) + '">Claim wBBC on Base</button>'
+            : "") +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  function burnsHtml() {
+    if (!ui.burns.length) return "<p class=\"wallet-help\">No burns yet.</p>";
+    return ui.burns
+      .map((b) => {
+        const votes = (b.releaseVotes && b.releaseVotes.count) || 0;
+        const rel = b.release && b.release.transaction && b.release.transaction.txHash;
+        return (
+          '<div class="bridge-track">' +
+          "<strong>Burn #" +
+          esc(b.burnNonce) +
+          "</strong> · " +
+          esc(bbcText(b.amount)) +
+          " BBC · " +
+          esc(b.state) +
+          "<div>Burned on Base: " +
+          esc((b.burn && b.burn.txHash) || "") +
+          "</div>" +
+          "<div>Finalized on Base: " +
+          esc(b.baseFinalized ? "yes" : "waiting") +
+          "</div>" +
+          "<div>Release votes: " +
+          esc(votes) +
+          " / 2</div>" +
+          (rel
+            ? '<div>Released: <a href="' + esc(explorerTx(rel)) + '">' + esc(rel) + "</a></div>"
+            : "") +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+    async function refreshLists() {
+    try {
+      ui.status = await apiGet("/api/v1/bridge/status");
+    } catch (e) {
+      // Keep the last advisory snapshot; on-chain checks still run before actions.
+    }
+    try {
+      const locks = await apiGet("/api/v1/bridge/locks");
+      ui.locks = (locks.items || (locks.data && locks.data.items) || []).slice();
+    } catch (e) {
+      ui.locks = [];
+    }
+    try {
+      const burns = await apiGet("/api/v1/bridge/burns");
+      ui.burns = (burns.items || (burns.data && burns.data.items) || []).slice();
+    } catch (e) {
+      ui.burns = [];
+    }
+    const lockBox = $("bridge-locks");
+    const burnBox = $("bridge-burns");
+    if (lockBox) lockBox.innerHTML = locksHtml();
+    if (burnBox) burnBox.innerHTML = burnsHtml();
+    bindClaimButtons();
+  }
+
+  function bindClaimButtons() {
+    document.querySelectorAll("[data-claim]").forEach((btn) => {
+      btn.onclick = () => claimLock(btn.getAttribute("data-claim"));
+    });
+  }
+
+  async function claimLock(lockNonce) {
+    try {
+      if (!ui.baseAccount) await connectBase();
+      const lock = ui.locks.find((l) => String(l.lockNonce) === String(lockNonce));
+      if (!lock) throw new Error("Lock not found.");
+      const chain = await apiGet("/api/v1/bridge/bbc-chain");
+      const need =
+        (chain.finality && (chain.finality.recommended_confirmations || chain.finality.recommendedConfirmations)) ||
+        120;
+      const best = chain.best_height || chain.bestHeight || 0;
+      const height = (lock.lock && lock.lock.blockHeight) || 0;
+      const current = Math.max(0, Number(best) - Number(height));
+      if (current < Number(need)) {
+        throw new Error("Lock has " + current + " / " + need + " confirmations.");
+      }
+      const sigsPayload = await apiGet("/api/v1/bridge/sigs?lock_nonce=" + encodeURIComponent(lockNonce));
+      const C = window.BridgeCrypto;
+      const msg = {
+        bbcChainId: ui.cfg.bbc.chainId,
+        bbcVault: ui.cfg.bbc.vaultHex,
+        bbcTxId: (lock.lock && lock.lock.txHash) || sigsPayload.bbcTxId,
+        bbcEventIndex: (lock.lock && lock.lock.eventIndex) || sigsPayload.bbcEventIndex || 0,
+        lockNonce: lock.lockNonce,
+        to: lock.to || ui.baseAccount,
+        amount: lock.amount,
+      };
+      const digest = C.claimDigest(
+        { chainId: ui.cfg.base.chainId, verifyingContract: ui.cfg.base.token },
+        msg
+      );
+      const operators = [];
+      for (const item of sigsPayload.signatures || []) {
+        const data =
+          "0x" +
+          C.bytesToHex(
+            C.encodeCall("isOperator(address)", [C.pad32(C.addressBytes(item.signer))])
+          );
+        const ok = decodeBool(await ethCall(data));
+        if (ok) operators.push(item.signer);
+      }
+      const sorted = C.verifyAndSortClaimSigs(digest, sigsPayload.signatures || [], operators);
+      const claimedData =
+        "0x" +
+        C.bytesToHex(
+          C.encodeCall("isClaimed(bytes32,uint32)", [C.bytes32(msg.bbcTxId), Number(msg.bbcEventIndex)])
+        );
+      if (decodeBool(await ethCall(claimedData))) throw new Error("This lock is already claimed.");
+      const call = C.encodeClaim(
+        msg.bbcTxId,
+        msg.bbcEventIndex,
+        msg.lockNonce,
+        msg.to,
+        msg.amount,
+        sorted.map((s) => s.signature)
+      );
+      setStatus("Confirm the claim transaction in your Base wallet. The wallet does not sign a claim message.", "waiting");
+      const txHash = await window.ethereum.request({
+        method: "eth_sendTransaction",
+        params: [
+          {
+            from: ui.baseAccount,
+            to: ui.cfg.base.token,
+            data: "0x" + C.bytesToHex(call),
+          },
+        ],
+      });
+      setStatus("Claim submitted: " + txHash, "ok");
+      await refreshLists();
+    } catch (err) {
+      setStatus(err.message || String(err), "error");
+    }
+  }
+
+  async function submitBurn() {
+    try {
+      if (!ui.cfg.configured) throw new Error("Bridge not configured.");
+      if (!ui.baseAccount) await connectBase();
+      const dest = $("bridge-bbc-to").value.trim();
+      const amount = parseBbcAmount($("bridge-burn-amount").value);
+      const decoded = window.decodeBbcAddress ? window.decodeBbcAddress(dest) : "";
+      if (!decoded) throw new Error("Enter a valid BBC bech32m address.");
+      const checked = await apiPost("/api/v1/bridge/validate-burn", { bbc_to: dest });
+      const chain = await readOnChainState();
+      const reason = blockReason("baseToBbc", amount, chain, ui.status);
+      if (reason) throw new Error(reason);
+      const C = window.BridgeCrypto;
+      const data = "0x" + C.bytesToHex(C.encodeBurnToBBC(checked.bbcToHex, amount));
+      setStatus("Confirm burnToBBC in your Base wallet. Burns are irreversible.", "waiting");
+      const txHash = await window.ethereum.request({
+        method: "eth_sendTransaction",
+        params: [{ from: ui.baseAccount, to: ui.cfg.base.token, data }],
+      });
+      setStatus("Burn submitted: " + txHash + ". Tracking finality and release votes.", "ok");
+      await refreshLists();
+    } catch (err) {
+      setStatus(err.message || String(err), "error");
+    }
+  }
+
+  async function submitLock() {
+    try {
+      if (!ui.cfg.configured) throw new Error("Bridge not configured.");
+      if (!ui.bbcAccount) await connectBbc();
+      if (!ui.baseAccount) await connectBase();
+      const amount = parseBbcAmount($("bridge-lock-amount").value);
+      const chain = await readOnChainState();
+      const reason = blockReason("bbcToBase", amount, chain, ui.status);
+      if (reason) throw new Error(reason);
+      const quote = await apiPost("/api/v1/bridge/simulate-lock", {});
+      $("bridge-lock-gas").textContent =
+        "Simulation " +
+        (quote.ok ? "ok" : "failed") +
+        ". Estimated gas " +
+        (quote.gas_used || "?") +
+        ", fee " +
+        bbcText(quote.fee_base || "0") +
+        " BBC.";
+      if (!quote.ok) throw new Error("bbc_simulate failed.");
+      const evm = ui.baseAccount.replace(/^0x/, "");
+      const p = window.blazar;
+      if (!p || typeof p.signAndSendTransaction !== "function") {
+        throw new Error("Blazar Wallet is required to lock BBC.");
+      }
+      setStatus("Approve the vault lock in Blazar Wallet.", "waiting");
+      const res = await p.signAndSendTransaction({
+        type: "contractCall",
+        contract: ui.cfg.bbc.vault,
+        entry: "lock",
+        argsHex: evm,
+        valueBase: amount.toString(),
+        maxStorageDeposit: "1000000000000000000",
+      });
+      setStatus("Lock submitted: " + (res.txid || "") + ". Waiting for confirmations.", "ok");
+      await refreshLists();
+    } catch (err) {
+      setStatus(err.message || String(err), "error");
+    }
+  }
+
+  function startPoll() {
+    stopPoll();
+    ui.pollTimer = setInterval(() => {
+      if (document.hidden) return;
+      refreshLists().catch(() => {});
+    }, POLL_MS);
+  }
+
+  function stopPoll() {
+    if (ui.pollTimer) clearInterval(ui.pollTimer);
+    ui.pollTimer = null;
+  }
+
+  async function renderBridge() {
+    if (typeof window.setActiveNav === "function") window.setActiveNav("bridge");
+    const app = $("app");
+    app.innerHTML = '<div class="loading-box">Loading Get BBC...</div>';
+    try {
+      ui.cfg = await apiGet("/api/v1/bridge/config");
+    } catch (e) {
+      app.innerHTML = '<div class="panel"><h3>Get BBC unavailable</h3><p>' + esc(e.message) + "</p></div>";
+      return;
+    }
+    if (!ui.cfg.enabled) {
+      location.hash = "#explore";
+      return;
+    }
+    installMockWallets();
+    if (!ui.baseAccount) ui.baseAccount = sessionStorage.getItem("bbc_bridge_base") || "";
+    if (!ui.bbcAccount) ui.bbcAccount = sessionStorage.getItem("bbc_bridge_bbc") || "";
+    if (window.state && window.state.walletAddress && !ui.bbcAccount) {
+      ui.bbcAccount = window.state.walletAddress;
+    }
+    if (!ui.cfg.configured) {
+      app.innerHTML =
+        '<section class="hero"><div><p class="mint-kicker">Testnet bridge</p><h1>Get BBC</h1>' +
+        "<p>Bridge not configured. Contract addresses and relayer endpoints are empty until an operator sets them. This page stays on Base Sepolia and is unlisted.</p></div></section>" +
+        buyHtml();
+      return;
+    }
+    let chain = {
+      tokenPaused: null,
+      remainingClaim: 0n,
+    };
+    try {
+      ui.status = await apiGet("/api/v1/bridge/status");
+    } catch (e) {
+      ui.status = null;
+    }
+    try {
+      chain = await readOnChainState();
+    } catch (e) {
+      chain = { tokenPaused: null, remainingClaim: 0n };
+    }
+    const defaultBbc = ui.bbcAccount || "";
+    app.innerHTML =
+      '<section class="hero"><div><p class="mint-kicker">Base Sepolia · unlisted</p><h1>Get BBC</h1>' +
+      "<p>Move BBC between Blazar Bot Chain and Base, then use it in the Bazaar. The relayer API is advisory; this page checks pause, caps, confirmations, and claim signatures itself.</p>" +
+      '<div class="hero-actions">' +
+      '<button class="btn-primary" id="bridge-connect-base">Connect Base wallet</button>' +
+      '<button class="btn-secondary" id="bridge-connect-bbc">Connect Blazar Wallet</button>' +
+      "</div>" +
+      '<p class="wallet-help" id="bridge-who">Base: ' +
+      esc(ui.baseAccount || "not connected") +
+      " · BBC: " +
+      esc(ui.bbcAccount || "not connected") +
+      "</p></div></section>" +
+      '<div class="panel"><h3>Limits and pause state</h3>' +
+      limitsHtml(chain, ui.status) +
+      "</div>" +
+      '<div class="bridge-grid">' +
+      '<div class="panel"><h3>Base → BBC</h3>' +
+      "<p>Burn wBBC on Base with <code>burnToBBC</code>. BBC is released from the vault after 2-of-3 operator votes.</p>" +
+      '<div class="field"><label for="bridge-bbc-to">BBC destination</label>' +
+      '<input id="bridge-bbc-to" value="' +
+      esc(defaultBbc) +
+      '" placeholder="bbc1..." autocomplete="off" /></div>' +
+      '<div class="field"><label for="bridge-burn-amount">Amount (wBBC)</label>' +
+      '<input id="bridge-burn-amount" inputmode="decimal" placeholder="10" /></div>' +
+      '<button class="btn-primary" id="bridge-burn-btn">Burn to BBC</button>' +
+      '<div id="bridge-burns">' +
+      burnsHtml() +
+      "</div></div>" +
+      '<div class="panel"><h3>BBC → Base</h3>' +
+      "<p>Lock BBC on the vault, wait for confirmations, then submit a 2-of-3 claim. Your wallet never signs a claim message.</p>" +
+      '<div class="field"><label for="bridge-lock-amount">Amount (BBC)</label>' +
+      '<input id="bridge-lock-amount" inputmode="decimal" placeholder="10" /></div>' +
+      '<p class="wallet-help" id="bridge-lock-gas"></p>' +
+      '<button class="btn-primary" id="bridge-lock-btn">Simulate and lock BBC</button>' +
+      '<div id="bridge-locks">' +
+      locksHtml() +
+      "</div></div></div>" +
+      buyHtml() +
+      '<p id="bridge-status" class="wallet-status" role="status"></p>';
+
+    $("bridge-connect-base").onclick = async () => {
+      try {
+        await connectBase();
+        $("bridge-who").textContent = "Base: " + ui.baseAccount + " · BBC: " + (ui.bbcAccount || "not connected");
+      } catch (err) {
+        setStatus(err.message, "error");
+      }
+    };
+    $("bridge-connect-bbc").onclick = async () => {
+      try {
+        await connectBbc();
+        $("bridge-who").textContent = "Base: " + (ui.baseAccount || "not connected") + " · BBC: " + ui.bbcAccount;
+        if ($("bridge-bbc-to") && !$("bridge-bbc-to").value) $("bridge-bbc-to").value = ui.bbcAccount;
+      } catch (err) {
+        setStatus(err.message, "error");
+      }
+    };
+    $("bridge-burn-btn").onclick = submitBurn;
+    $("bridge-lock-btn").onclick = submitLock;
+    bindClaimButtons();
+    await refreshLists();
+    startPoll();
+  }
+
+  window.renderBridge = renderBridge;
+  window.stopBridgePoll = stopPoll;
+
+  window.loadBridgeNav = async function loadBridgeNav() {
+    try {
+      const cfg = await apiGet("/api/v1/bridge/config");
+      const link = document.getElementById("nav-bridge");
+      if (link) link.classList.toggle("hidden", !cfg.enabled);
+      return cfg;
+    } catch (e) {
+      return { enabled: false };
+    }
+  };
+})();

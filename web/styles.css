@@ -594,3 +594,13 @@ button.ext-unavailable { color: var(--text-muted); border-style: dashed; }
 }
 .profile-offer-note { font-size: 0.78rem; color: var(--text-muted); }
 .badge-overlay.offer { left: auto; right: 10px; background: var(--success); }
+
+.bridge-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0; }
+@media (max-width: 900px) { .bridge-grid { grid-template-columns: 1fr; } }
+.bridge-limits { margin: 12px 0; }
+.bridge-track {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  margin-top: 10px; background: var(--bg-soft);
+}
+.bridge-track a { color: var(--accent); font-weight: 600; }
+.bridge-track .btn-primary { margin-top: 8px; }
