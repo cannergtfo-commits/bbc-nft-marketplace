@@ -12,6 +12,7 @@
     bbcAccount: "",
     locks: [],
     burns: [],
+    claims: [],
     pollTimer: null,
     lastError: "",
   };
@@ -47,10 +48,17 @@
     return BigInt(w) * ONE + BigInt((f + "0".repeat(18)).slice(0, 18));
   }
 
+  function apiErrorMessage(data, status) {
+    const err = data && data.error;
+    if (typeof err === "string" && err) return err;
+    if (err && typeof err.message === "string" && err.message) return err.message;
+    return "HTTP " + status;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (!res.ok) throw new Error(apiErrorMessage(data, res.status));
     return data;
   }
 
@@ -61,7 +69,7 @@
       body: JSON.stringify(payload || {}),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (!res.ok) throw new Error(apiErrorMessage(data, res.status));
     return data;
   }
 
@@ -466,11 +474,81 @@
     } catch (e) {
       ui.burns = [];
     }
+    ui.claims = [];
+    if (ui.baseAccount) {
+      try {
+        let cursor = "";
+        for (let page = 0; page < 5; page++) {
+          const qs = "limit=20" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+          const payload = await apiGet(
+            "/api/v1/bridge/claims/" + encodeURIComponent(ui.baseAccount) + "?" + qs
+          );
+          const parsed = window.BridgeCrypto.parseBoardClaimsPage(payload);
+          ui.claims = ui.claims.concat(parsed.items);
+          if (!parsed.nextCursor) break;
+          cursor = parsed.nextCursor;
+        }
+      } catch (e) {
+        ui.claims = [];
+      }
+    }
     const lockBox = $("bridge-locks");
     const burnBox = $("bridge-burns");
+    const claimBox = $("bridge-claims");
+    const reviewBox = $("bridge-manual-review");
     if (lockBox) lockBox.innerHTML = locksHtml();
     if (burnBox) burnBox.innerHTML = burnsHtml();
+    if (claimBox) claimBox.innerHTML = claimsHtml();
+    if (reviewBox) reviewBox.innerHTML = manualReviewHtml();
     bindClaimButtons();
+  }
+
+  function manualReviewCount(status) {
+    const value = status && (status.manualReview || (status.data && status.data.manualReview));
+    if (typeof value === "number") return value;
+    if (value && typeof value.count === "number") return value.count;
+    return 0;
+  }
+
+  function manualReviewHtml() {
+    const held = ui.burns.filter((b) => {
+      if (b.releaseState !== "manual_review") return false;
+      if (!ui.baseAccount) return false;
+      return String(b.from || "").toLowerCase() === String(ui.baseAccount).toLowerCase();
+    });
+    if (!held.length) return "";
+    const count = manualReviewCount(ui.status);
+    return (
+      '<div class="panel" id="bridge-manual-review-notice"><h3>Manual review</h3><p>' +
+      esc(
+        "A burn of yours is held for operator review and will not be released until that review finishes. Do not burn again for the same funds."
+      ) +
+      (count ? " Relayer manual-review count: " + esc(count) + "." : "") +
+      "</p></div>"
+    );
+  }
+
+  function claimsHtml() {
+    if (!ui.baseAccount) return "";
+    if (!ui.claims.length) return '<p class="wallet-help">No signature-board claims for this Base address yet.</p>';
+    return ui.claims
+      .map((c) => {
+        return (
+          '<div class="bridge-track">' +
+          "<strong>Claim " +
+          esc(c.lockNonce) +
+          "</strong> · " +
+          esc(c.status) +
+          "<div>Confirmations: " +
+          esc(c.confirmations.current == null ? "unknown" : c.confirmations.current) +
+          " / " +
+          esc(c.confirmations.required) +
+          "</div>" +
+          (c.claimedTx ? "<div>Claimed tx: " + esc(c.claimedTx) + "</div>" : "") +
+          "</div>"
+        );
+      })
+      .join("");
   }
 
   function bindClaimButtons() {
@@ -510,73 +588,38 @@
         (recentHit && recentHit.eventIndex != null ? recentHit.eventIndex : null) ??
         ((lock.lock && lock.lock.eventIndex) || 0);
       const claimId = window.BridgeCrypto.claimId(claimTx, claimIndex);
-      const sigsPayload = await apiGet(
-        "/api/v1/bridge/sigs?lock_nonce=" +
-          encodeURIComponent(lockNonce) +
-          "&evm_address=" +
-          encodeURIComponent(lock.to || ui.baseAccount) +
-          "&claim_id=" +
-          encodeURIComponent(claimId) +
-          "&bbc_tx_id=" +
-          encodeURIComponent(claimTx) +
-          "&bbc_event_index=" +
-          encodeURIComponent(String(claimIndex))
-      );
-      const parsedSigs = window.BridgeCrypto.parseClaimSignatures(sigsPayload);
       const C = window.BridgeCrypto;
-      const msg = {
+      const boardPayload = await apiGet("/api/v1/bridge/claim/" + encodeURIComponent(claimId));
+      const claim = C.parseBoardClaim(boardPayload);
+      C.validateBoardClaim(claim, {
+        chainId: ui.cfg.base.chainId,
+        verifyingContract: ui.cfg.base.token,
         bbcChainId: ui.cfg.bbc.chainId,
         bbcVault: ui.cfg.bbc.vaultHex,
-        bbcTxId:
-          (recentHit && (recentHit.txid || recentHit.txHash)) ||
-          (lock.lock && lock.lock.txHash) ||
-          sigsPayload.bbcTxId,
-        bbcEventIndex:
-          (recentHit && recentHit.eventIndex != null ? recentHit.eventIndex : null) ??
-          ((lock.lock && lock.lock.eventIndex) || sigsPayload.bbcEventIndex || 0),
-        lockNonce: lock.lockNonce,
-        to: lock.to || ui.baseAccount,
-        amount: lock.amount,
-      };
-      const digest = C.claimDigest(
-        { chainId: ui.cfg.base.chainId, verifyingContract: ui.cfg.base.token },
-        msg
-      );
+      });
+      if (claim.status === "claimed") throw new Error("This lock is already claimed.");
+      if (claim.status !== "ready") throw new Error("Claim signatures are not ready yet.");
       const operators = [];
-      for (const item of parsedSigs) {
-        let signer = String(item.signer || "");
-        if (!/^0x[0-9a-fA-F]{40}$/.test(signer)) {
-          try {
-            signer = C.recoverSigner(
-              C.claimDigest(
-                { chainId: ui.cfg.base.chainId, verifyingContract: ui.cfg.base.token },
-                msg
-              ),
-              item.signature
-            );
-          } catch (e) {
-            continue;
-          }
-        }
+      for (const item of claim.signatures) {
         const data =
           "0x" +
-          C.bytesToHex(C.encodeCall("isOperator(address)", [C.pad32(C.addressBytes(signer))]));
+          C.bytesToHex(C.encodeCall("isOperator(address)", [C.pad32(C.addressBytes(item.signer))]));
         const ok = decodeBool(await ethCall(data));
-        if (ok) operators.push(signer);
+        if (ok) operators.push(item.signer);
       }
-      const sorted = C.verifyAndSortClaimSigs(digest, parsedSigs, operators);
+      const sorted = C.submitBoardSignatures(claim, operators);
       const claimedData =
         "0x" +
         C.bytesToHex(
-          C.encodeCall("isClaimed(bytes32,uint32)", [C.bytes32(msg.bbcTxId), Number(msg.bbcEventIndex)])
+          C.encodeCall("isClaimed(bytes32,uint32)", [C.bytes32(claim.bbcTxId), Number(claim.bbcEventIndex)])
         );
       if (decodeBool(await ethCall(claimedData))) throw new Error("This lock is already claimed.");
       const call = C.encodeClaim(
-        msg.bbcTxId,
-        msg.bbcEventIndex,
-        msg.lockNonce,
-        msg.to,
-        msg.amount,
+        claim.bbcTxId,
+        claim.bbcEventIndex,
+        claim.lockNonce,
+        claim.to,
+        claim.amount,
         sorted.map((s) => s.signature)
       );
       setStatus("Confirm the claim transaction in your Base wallet. The wallet does not sign a claim message.", "waiting");
@@ -741,6 +784,7 @@
       '<div class="panel"><h3>Limits and pause state</h3>' +
       limitsHtml(chain, ui.status) +
       "</div>" +
+      '<div id="bridge-manual-review"></div>' +
       '<div class="bridge-grid">' +
       '<div class="panel"><h3>Base → BBC</h3>' +
       "<p>Burn wBBC on Base with <code>burnToBBC</code>. BBC is released from the vault after 2-of-3 operator votes.</p>" +
@@ -762,7 +806,7 @@
       '<button class="btn-primary" id="bridge-lock-btn">Simulate and lock BBC</button>' +
       '<div id="bridge-locks">' +
       locksHtml() +
-      "</div></div></div>" +
+      '</div><div id="bridge-claims"></div></div></div>' +
       buyHtml() +
       '<p id="bridge-status" class="wallet-status" role="status"></p>';
 
@@ -770,6 +814,7 @@
       try {
         await connectBase();
         $("bridge-who").textContent = "Base: " + ui.baseAccount + " · BBC: " + (ui.bbcAccount || "not connected");
+        await refreshLists();
       } catch (err) {
         setStatus(err.message, "error");
       }

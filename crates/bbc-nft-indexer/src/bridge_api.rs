@@ -29,6 +29,20 @@ fn bad(msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+fn board_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": {
+                "code": code,
+                "message": message,
+                "requestId": "req_local"
+            }
+        })),
+    )
+        .into_response()
+}
+
 pub async fn bridge_config(State(st): State<AppState>) -> Response {
     let _ = crate::bridge::self_check();
     Json(st.bridge.public_json()).into_response()
@@ -82,96 +96,185 @@ pub async fn bridge_burns(State(st): State<AppState>) -> Response {
     proxy_get(&url).await
 }
 
-#[derive(Deserialize)]
-pub struct SigsQuery {
-    pub lock_nonce: Option<String>,
-    pub evm_address: Option<String>,
-    pub claim_id: Option<String>,
-    pub bbc_tx_id: Option<String>,
-    pub bbc_event_index: Option<u32>,
-}
-
-pub async fn bridge_sigs(State(st): State<AppState>, Query(q): Query<SigsQuery>) -> Response {
+pub async fn bridge_claim(State(st): State<AppState>, Path(claim_id): Path<String>) -> Response {
     if !st.bridge.enabled {
         return disabled();
     }
-    let nonce = q
-        .lock_nonce
-        .as_deref()
-        .unwrap_or("")
-        .parse::<u64>()
-        .unwrap_or(u64::MAX);
-    if nonce == u64::MAX {
-        return bad("lock_nonce is required");
+    if crate::bridge::parse_bytes32(&claim_id).is_err() {
+        return board_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PARAMETER",
+            "Malformed claim id.",
+        );
     }
     if st.bridge.mock {
-        return match st.mock_bridge.sigs_json(&st.bridge, nonce) {
-            Ok(mut v) => {
-                let recent = st
-                    .mock_bridge
-                    .status_json(&st.bridge)
-                    .get("recentLocks")
-                    .and_then(|x| x.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some((txid, event_index)) =
-                    crate::bridge::find_recent_lock(&recent, &nonce.to_string(), "")
-                    && let Some(obj) = v.as_object_mut()
-                {
-                    obj.insert("bbcTxId".to_string(), serde_json::json!(txid));
-                    obj.insert("bbcEventIndex".to_string(), serde_json::json!(event_index));
-                }
-                Json(v).into_response()
-            }
-            Err(e) => bad(e),
+        return match st.mock_bridge.board_claim_json(&st.bridge, &claim_id) {
+            Ok(v) => match checked_board_claim(&st.bridge, &v, true) {
+                Ok(()) => Json(v).into_response(),
+                Err(e) => board_error(StatusCode::BAD_GATEWAY, "INTERNAL_ERROR", &e),
+            },
+            Err(_) => board_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Claim not found."),
         };
     }
     if st.bridge.sigs_api.is_empty() {
-        return bad("bridge signature API is not configured");
+        return board_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Signature board is not configured.",
+        );
     }
-    let evm = q.evm_address.clone().unwrap_or_default();
-    let claim_id = if let Some(id) = q.claim_id.clone().filter(|s| !s.is_empty()) {
-        id
-    } else if let (Some(tx), Some(index)) = (q.bbc_tx_id.as_deref(), q.bbc_event_index) {
-        match crate::bridge::parse_bytes32(tx) {
-            Ok(bytes) => format!("0x{}", hex::encode(crate::bridge::claim_id(&bytes, index))),
-            Err(_) => String::new(),
-        }
-    } else {
-        String::new()
-    };
-    let urls = crate::bridge::signature_board_urls(&st.bridge.sigs_api, &evm, &claim_id);
-    if urls.is_empty() {
-        return bad("evm_address or claim_id is required");
-    }
-    let mut signatures = Vec::new();
-    for url in urls {
-        if let Ok(body) = fetch_json(&url).await {
-            for item in crate::bridge::parse_claim_signatures(&body) {
-                signatures.push(serde_json::json!({
-                    "signer": item.signer,
-                    "signature": item.signature
-                }));
-            }
-        }
-    }
-    Json(serde_json::json!({
-        "format": "eip712-claim-v1",
-        "lockNonce": nonce.to_string(),
-        "signatures": signatures
-    }))
-    .into_response()
+    let url = crate::bridge::signature_board_claim_url(&st.bridge.sigs_api, &claim_id);
+    proxy_board(&st.bridge, &url, true).await
 }
 
-async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
-    let res = reqwest::Client::new()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    res.json::<serde_json::Value>()
-        .await
-        .map_err(|e| e.to_string())
+#[derive(Deserialize)]
+pub struct ClaimsQuery {
+    pub limit: Option<String>,
+    pub cursor: Option<String>,
+    pub status: Option<String>,
+}
+
+pub async fn bridge_claims(
+    State(st): State<AppState>,
+    Path(evm_address): Path<String>,
+    Query(q): Query<ClaimsQuery>,
+) -> Response {
+    if !st.bridge.enabled {
+        return disabled();
+    }
+    if parse_evm_address(&evm_address).is_err() {
+        return board_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ADDRESS",
+            "Malformed EVM address.",
+        );
+    }
+    let limit = match q.limit.as_deref() {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => {
+                return board_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_PARAMETER",
+                    "Invalid limit.",
+                );
+            }
+        },
+    };
+    if let Some(status) = q.status.as_deref()
+        && !matches!(status, "pending" | "ready" | "claimed")
+    {
+        return board_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PARAMETER",
+            "Invalid status.",
+        );
+    }
+    if st.bridge.mock {
+        return match st.mock_bridge.board_claims_json(
+            &st.bridge,
+            &evm_address,
+            limit,
+            q.cursor.as_deref(),
+            q.status.as_deref(),
+        ) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => board_error(StatusCode::BAD_REQUEST, "INVALID_PARAMETER", &e),
+        };
+    }
+    if st.bridge.sigs_api.is_empty() {
+        return board_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "Signature board is not configured.",
+        );
+    }
+    let url = crate::bridge::signature_board_claims_url(
+        &st.bridge.sigs_api,
+        &evm_address,
+        Some(limit),
+        q.cursor.as_deref(),
+        q.status.as_deref(),
+    );
+    proxy_board(&st.bridge, &url, false).await
+}
+
+fn pinned_claim(cfg: &crate::bridge::BridgeConfig) -> crate::bridge::PinnedClaim {
+    crate::bridge::PinnedClaim {
+        chain_id: cfg.base_chain_id,
+        verifying_contract: cfg.token_address.clone(),
+        bbc_chain_id: cfg.bbc_chain_id,
+        bbc_vault: cfg.vault_hex.clone(),
+    }
+}
+
+fn checked_board_claim(
+    cfg: &crate::bridge::BridgeConfig,
+    body: &serde_json::Value,
+    mock_operators: bool,
+) -> Result<(), String> {
+    let claim = crate::bridge::parse_board_claim(body)?;
+    crate::bridge::validate_board_claim(&claim, &pinned_claim(cfg))?;
+    if mock_operators && claim.status == "ready" {
+        let ops = crate::bridge::test_operator_addresses()?;
+        let _ = crate::bridge::submit_board_signatures(&claim, &ops)?;
+    }
+    let recent = body.get("bbcTxId").and_then(|v| v.as_str()).unwrap_or("");
+    let _ = crate::bridge::find_recent_lock(
+        &[serde_json::json!({
+            "txid": recent,
+            "eventIndex": claim.bbc_event_index,
+            "lockNonce": claim.lock_nonce,
+            "to": claim.to
+        })],
+        &claim.lock_nonce,
+        &claim.to,
+    );
+    Ok(())
+}
+
+async fn proxy_board(cfg: &crate::bridge::BridgeConfig, url: &str, single: bool) -> Response {
+    let res = match reqwest::Client::new().get(url).send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return board_error(
+                StatusCode::BAD_GATEWAY,
+                "SERVICE_UNAVAILABLE",
+                "Signature board request failed.",
+            );
+        }
+    };
+    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = res.json::<serde_json::Value>().await.unwrap_or_default();
+    if !status.is_success() {
+        if crate::bridge::parse_board_error(&body).is_ok() {
+            return (status, Json(body)).into_response();
+        }
+        return board_error(
+            status,
+            "INTERNAL_ERROR",
+            "Signature board returned an error.",
+        );
+    }
+    let parsed = if single {
+        checked_board_claim(cfg, &body, false)
+    } else {
+        crate::bridge::parse_board_claims_page(&body).and_then(|(_, claims, _, _)| {
+            for claim in &claims {
+                crate::bridge::validate_board_claim(claim, &pinned_claim(cfg))?;
+            }
+            Ok(())
+        })
+    };
+    match parsed {
+        Ok(()) => Json(body).into_response(),
+        Err(_) => board_error(
+            StatusCode::BAD_GATEWAY,
+            "INTERNAL_ERROR",
+            "Signature board response did not match the read contract.",
+        ),
+    }
 }
 
 pub async fn bridge_vault_state(State(st): State<AppState>) -> Response {
@@ -251,11 +354,12 @@ pub async fn bridge_release_check(
         return Json(st.mock_bridge.release_check_json(&burn_id)).into_response();
     }
     match crate::bridge::parse_bytes32(&burn_id) {
-        Ok(id) => match live_release_seen(&st.bridge.vault_address, &id).await {
+        Ok(id) => match live_released_view(&st.bridge.vault_address, &id).await {
             Ok(released) => Json(serde_json::json!({
                 "ok": true,
                 "burnId": burn_id,
-                "released": released
+                "released": released,
+                "source": "released"
             }))
             .into_response(),
             Err(e) => Json(serde_json::json!({
@@ -362,17 +466,35 @@ async fn live_release_votes(vault: &str, burn_id: &[u8; 32]) -> Result<u32, Stri
     Ok(crate::bridge::count_release_votes(&events, burn_id))
 }
 
-async fn live_release_seen(vault: &str, burn_id: &[u8; 32]) -> Result<bool, String> {
-    let items = live_logs(vault, &vault_topic("VaultReleased")).await?;
-    for item in items {
-        let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
-        if let Ok(bytes) = hex::decode(data.trim_start_matches("0x"))
-            && bytes.get(..32) == Some(burn_id.as_slice())
-        {
-            return Ok(true);
-        }
+async fn live_released_view(vault: &str, burn_id: &[u8; 32]) -> Result<bool, String> {
+    if vault.is_empty() {
+        return Err("vault is not configured".to_string());
     }
-    Ok(false)
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    let result = rpc_call(
+        &rpc,
+        "bbc_call",
+        serde_json::json!({
+            "address": vault,
+            "entry": "released",
+            "args": hex::encode(burn_id)
+        }),
+    )
+    .await?;
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        return Err(result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("released view failed")
+            .to_string());
+    }
+    let output = result
+        .get("output")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "released view missing output".to_string())?;
+    crate::bridge::decode_vault_released(output)
 }
 
 pub async fn bridge_bbc_chain(State(st): State<AppState>) -> Response {
@@ -577,6 +699,16 @@ pub async fn mock_claim(State(st): State<AppState>, Json(req): Json<MockClaimReq
     }
     let nonce = req.lock_nonce.parse::<u64>().unwrap_or(u64::MAX);
     match st.mock_bridge.record_claim(nonce) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn mock_manual_review(State(st): State<AppState>) -> Response {
+    if !st.bridge.enabled || !st.bridge.mock {
+        return disabled();
+    }
+    match st.mock_bridge.hold_latest_burn_for_review() {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad(e),
     }

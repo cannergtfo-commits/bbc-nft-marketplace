@@ -185,7 +185,7 @@ impl BridgeConfig {
                 "vaultHex": self.vault_hex,
             },
             "statusApi": if self.mock { "/api/v1/bridge/status" } else { self.status_api.as_str() },
-            "sigsApi": if self.mock { "/api/v1/bridge/sigs" } else { self.sigs_api.as_str() },
+            "sigsApi": if self.mock { "/api/v1/bridge" } else { self.sigs_api.as_str() },
             "sigsReadPaths": ["/api/claims/:evmAddress", "/api/claim/:claimId"],
             "buy": {
                 "dexUrl": self.dex_url,
@@ -257,6 +257,7 @@ struct MockLock {
     amount: String,
     block_height: u64,
     claimed: bool,
+    claimed_tx: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -274,6 +275,7 @@ struct MockBurn {
     release_state: String,
     receipt_status: String,
     onchain_released: bool,
+    hold_manual_review: bool,
 }
 
 impl MockBridge {
@@ -293,6 +295,10 @@ impl MockBridge {
             g.bbc_height = g.bbc_height.saturating_add(40);
             g.base_height = g.base_height.saturating_add(2);
             for burn in &mut g.burns {
+                if burn.hold_manual_review || burn.release_state == "manual_review" {
+                    burn.release_state = "manual_review".to_string();
+                    continue;
+                }
                 if !burn.finalized {
                     burn.finalized = true;
                     burn.release_state = "pending".to_string();
@@ -303,12 +309,15 @@ impl MockBridge {
                     burn.release_txid =
                         "0x1616161616161616161616161616161616161616161616161616161616161616"
                             .to_string();
-                } else if burn.release_state == "sent" {
+                } else if burn.release_state == "sent" && !burn.hold_manual_review {
                     burn.votes = 2;
                     burn.release_state = "confirmed".to_string();
                     burn.receipt_status = "success".to_string();
                     burn.released = true;
                     burn.onchain_released = true;
+                } else if burn.hold_manual_review && burn.release_state != "manual_review" {
+                    burn.release_state = "manual_review".to_string();
+                    burn.receipt_status = String::new();
                 }
             }
         }
@@ -420,8 +429,27 @@ impl MockBridge {
             },
             "releases": self.release_records(),
             "releaseStateCounts": self.release_state_counts(),
-            "recentLocks": self.recent_locks()
+            "recentLocks": self.recent_locks(),
+            "manualReview": {
+                "count": self.manual_review_count(),
+                "alert": self.manual_review_count() > 0
+            }
         })
+    }
+
+    fn manual_review_count(&self) -> u64 {
+        manual_review_count(&serde_json::json!({
+            "manualReview": self
+                .lock_state()
+                .ok()
+                .map(|s| {
+                    s.burns
+                        .iter()
+                        .filter(|b| b.release_state == "manual_review")
+                        .count()
+                })
+                .unwrap_or(0)
+        }))
     }
 
     fn release_records(&self) -> Vec<serde_json::Value> {
@@ -545,7 +573,8 @@ impl MockBridge {
         serde_json::json!({
             "ok": true,
             "burnId": burn_id,
-            "released": onchain
+            "released": onchain,
+            "source": "released"
         })
     }
 
@@ -564,6 +593,7 @@ impl MockBridge {
             amount: amount.to_string(),
             block_height: height,
             claimed: false,
+            claimed_tx: String::new(),
         });
         Ok(serde_json::json!({
             "txid": tx.trim_start_matches("0x"),
@@ -597,6 +627,7 @@ impl MockBridge {
             release_state: "pending".to_string(),
             receipt_status: String::new(),
             onchain_released: false,
+            hold_manual_review: false,
         });
         Ok(serde_json::json!({
             "txHash": tx,
@@ -611,9 +642,28 @@ impl MockBridge {
             return Err("unknown lock".to_string());
         };
         lock.claimed = true;
+        lock.claimed_tx =
+            "0x6666666666666666666666666666666666666666666666666666666666666666".to_string();
         Ok(serde_json::json!({
-            "txHash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+            "txHash": lock.claimed_tx,
             "lockNonce": lock_nonce.to_string()
+        }))
+    }
+
+    /// Hold the latest burn for operator review. Mock only.
+    pub fn hold_latest_burn_for_review(&self) -> Result<serde_json::Value, String> {
+        let mut g = self.lock_state()?;
+        let Some(burn) = g.burns.last_mut() else {
+            return Err("no burn to review".to_string());
+        };
+        burn.hold_manual_review = true;
+        burn.finalized = true;
+        burn.release_state = "manual_review".to_string();
+        burn.released = false;
+        burn.onchain_released = false;
+        Ok(serde_json::json!({
+            "burnId": burn.burn_id,
+            "releaseState": burn.release_state
         }))
     }
 
@@ -641,15 +691,74 @@ impl MockBridge {
         serde_json::json!({ "items": items, "nextCursor": null })
     }
 
-    pub fn sigs_json(
+    pub fn board_claim_json(
         &self,
         cfg: &BridgeConfig,
-        lock_nonce: u64,
+        claim_id_hex: &str,
     ) -> Result<serde_json::Value, String> {
         let g = self.lock_state()?;
-        let Some(lock) = g.locks.iter().find(|l| l.lock_nonce == lock_nonce) else {
-            return Err("lock not found".to_string());
-        };
+        let height = g.bbc_height;
+        for lock in &g.locks {
+            let tx = parse_bytes32(&lock.bbc_tx_id)?;
+            let id = format!("0x{}", hex::encode(claim_id(&tx, lock.bbc_event_index)));
+            if id.eq_ignore_ascii_case(claim_id_hex) {
+                return self.board_claim_for_lock(cfg, lock, height);
+            }
+        }
+        Err("NOT_FOUND".to_string())
+    }
+
+    pub fn board_claims_json(
+        &self,
+        cfg: &BridgeConfig,
+        address: &str,
+        limit: u64,
+        cursor: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let g = self.lock_state()?;
+        let height = g.bbc_height;
+        let mut locks: Vec<&MockLock> = g
+            .locks
+            .iter()
+            .filter(|l| l.to.eq_ignore_ascii_case(address))
+            .collect();
+        locks.sort_by_key(|lock| std::cmp::Reverse(lock.lock_nonce));
+        let after = cursor.and_then(|c| c.parse::<u64>().ok());
+        let mut items = Vec::new();
+        let mut next_cursor = serde_json::Value::Null;
+        for lock in locks {
+            if let Some(after_nonce) = after
+                && lock.lock_nonce >= after_nonce
+            {
+                continue;
+            }
+            let claim = self.board_claim_for_lock(cfg, lock, height)?;
+            if let Some(want) = status
+                && claim.get("status").and_then(|v| v.as_str()) != Some(want)
+            {
+                continue;
+            }
+            if items.len() as u64 >= limit {
+                next_cursor = serde_json::json!(lock.lock_nonce.saturating_add(1).to_string());
+                break;
+            }
+            items.push(claim);
+        }
+        Ok(serde_json::json!({
+            "address": address,
+            "items": items,
+            "limit": limit,
+            "nextCursor": next_cursor
+        }))
+    }
+
+    fn board_claim_for_lock(
+        &self,
+        cfg: &BridgeConfig,
+        lock: &MockLock,
+        bbc_height: u64,
+    ) -> Result<serde_json::Value, String> {
         let token = parse_evm_address(&cfg.token_address)?;
         let vault = parse_bytes32(&cfg.vault_hex)?;
         let tx = parse_bytes32(&lock.bbc_tx_id)?;
@@ -672,6 +781,14 @@ impl MockBridge {
         let s1 = sign_digest(&test_secret_u16(0x1002), &digest)?;
         let ops = test_operator_addresses()?;
         let sorted = verify_and_sort_claim_sigs(&digest, &[s0, s1], &ops)?;
+        let current = bbc_height.saturating_sub(lock.block_height);
+        let status = if lock.claimed {
+            "claimed"
+        } else if sorted.len() >= CLAIM_THRESHOLD {
+            "ready"
+        } else {
+            "pending"
+        };
         let sig_bytes: Vec<Vec<u8>> = sorted.iter().map(|s| s.signature.clone()).collect();
         let _ = encode_claim_call(
             &tx,
@@ -682,24 +799,36 @@ impl MockBridge {
             &sig_bytes,
         )?;
         let _ = encode_burn_to_bbc(&vault, amount);
-        let _ = claim_id(&tx, lock.bbc_event_index);
-        let items: Vec<serde_json::Value> = sorted
+        let signatures: Vec<serde_json::Value> = sorted
             .iter()
             .map(|s| {
                 serde_json::json!({
-                    "signer": format!("0x{}", hex::encode(s.signer)),
+                    "signer": eip55_address(&s.signer),
                     "signature": format!("0x{}", hex::encode(&s.signature))
                 })
             })
             .collect();
         Ok(serde_json::json!({
-            "format": "eip712-claim-v1",
-            "lockNonce": lock.lock_nonce.to_string(),
+            "format": BOARD_FORMAT,
+            "claimId": format!("0x{}", hex::encode(claim_id(&tx, lock.bbc_event_index))),
+            "bbcChainId": cfg.bbc_chain_id,
+            "bbcVault": cfg.vault_hex,
             "bbcTxId": lock.bbc_tx_id,
             "bbcEventIndex": lock.bbc_event_index,
-            "to": lock.to,
+            "lockNonce": lock.lock_nonce.to_string(),
+            "to": eip55_address(&to),
             "amount": lock.amount,
-            "signatures": items
+            "domain": {
+                "name": "WrappedBBC",
+                "version": "1",
+                "chainId": cfg.base_chain_id,
+                "verifyingContract": eip55_address(&token)
+            },
+            "signatures": signatures,
+            "threshold": CLAIM_THRESHOLD,
+            "status": status,
+            "confirmations": { "current": current, "required": 120 },
+            "claimedTx": if lock.claimed { serde_json::json!(lock.claimed_tx) } else { serde_json::Value::Null }
         }))
     }
 
@@ -854,7 +983,7 @@ pub fn release_state_label(state: &str) -> &'static str {
 }
 
 /// A burn is shown as released only when the relayer reports a terminal success
-/// and the vault `VaultReleased` event was verified on chain.
+/// and the vault view `released(burn_id)` is true.
 pub fn release_verified(state: &str, onchain_released: bool) -> bool {
     release_is_done(state) && onchain_released
 }
@@ -1307,65 +1436,365 @@ pub fn verify_and_sort_claim_sigs(
     Ok(recovered)
 }
 
-/// One claim signature as returned by the status API or the signature board.
+/// Signature-board claim status.
+pub const BOARD_FORMAT: &str = "eip712-claim-v1";
+
+/// One signature from `GET /api/claim/:claimId`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimSignature {
-    pub signer: Option<String>,
+pub struct BoardSignature {
+    pub signer: String,
     pub signature: String,
 }
 
-/// Parse signature-board or status-API JSON without assuming a final schema.
-pub fn parse_claim_signatures(value: &serde_json::Value) -> Vec<ClaimSignature> {
-    let mut out = Vec::new();
-    collect_claim_signatures(value, &mut out);
+/// Exact single-claim response from the signature board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardClaim {
+    pub format: String,
+    pub claim_id: String,
+    pub bbc_chain_id: u32,
+    pub bbc_vault: String,
+    pub bbc_tx_id: String,
+    pub bbc_event_index: u32,
+    pub lock_nonce: String,
+    pub to: String,
+    pub amount: String,
+    pub domain_name: String,
+    pub domain_version: String,
+    pub domain_chain_id: u64,
+    pub verifying_contract: String,
+    pub signatures: Vec<BoardSignature>,
+    pub threshold: u64,
+    pub status: String,
+    pub confirmations_current: Option<u64>,
+    pub confirmations_required: u64,
+    pub claimed_tx: Option<String>,
+}
+
+/// Values the UI pins before trusting a board claim.
+#[derive(Clone, Debug)]
+pub struct PinnedClaim {
+    pub chain_id: u64,
+    pub verifying_contract: String,
+    pub bbc_chain_id: u32,
+    pub bbc_vault: String,
+}
+
+/// Parse the signature-board error object `{error:{code,message,requestId}}`.
+pub fn parse_board_error(value: &serde_json::Value) -> Result<(String, String, String), String> {
+    let err = value
+        .get("error")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "board error is missing error object".to_string())?;
+    let code = err
+        .get("code")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing code".to_string())?;
+    let message = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing message".to_string())?;
+    let request_id = err
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing requestId".to_string())?;
+    Ok((
+        code.to_string(),
+        message.to_string(),
+        request_id.to_string(),
+    ))
+}
+
+/// Parse one signature-board claim. Missing or mistyped fields are rejected.
+pub fn parse_board_claim(value: &serde_json::Value) -> Result<BoardClaim, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "claim response is not an object".to_string())?;
+    let format = required_str(obj, "format")?;
+    if format != BOARD_FORMAT {
+        return Err("claim format is not eip712-claim-v1".to_string());
+    }
+    let domain = obj
+        .get("domain")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "claim is missing domain".to_string())?;
+    let signatures = obj
+        .get("signatures")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "claim is missing signatures".to_string())?;
+    let mut parsed_sigs = Vec::new();
+    for item in signatures {
+        let sig = item
+            .as_object()
+            .ok_or_else(|| "signature entry is not an object".to_string())?;
+        parsed_sigs.push(BoardSignature {
+            signer: required_str(sig, "signer")?,
+            signature: required_str(sig, "signature")?,
+        });
+    }
+    let confirmations = obj
+        .get("confirmations")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "claim is missing confirmations".to_string())?;
+    let current = match confirmations.get("current") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "confirmations.current must be an integer or null".to_string())?,
+        ),
+        None => return Err("claim is missing confirmations.current".to_string()),
+    };
+    let claimed_tx = match obj.get("claimedTx") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "claimedTx must be a string or null".to_string())?
+                .to_string(),
+        ),
+        None => return Err("claim is missing claimedTx".to_string()),
+    };
+    let status = required_str(obj, "status")?;
+    if !matches!(status.as_str(), "pending" | "ready" | "claimed") {
+        return Err("claim status is not pending, ready, or claimed".to_string());
+    }
+    Ok(BoardClaim {
+        format,
+        claim_id: required_str(obj, "claimId")?,
+        bbc_chain_id: required_u32(obj, "bbcChainId")?,
+        bbc_vault: required_str(obj, "bbcVault")?,
+        bbc_tx_id: required_str(obj, "bbcTxId")?,
+        bbc_event_index: required_u32(obj, "bbcEventIndex")?,
+        lock_nonce: required_str(obj, "lockNonce")?,
+        to: required_str(obj, "to")?,
+        amount: required_str(obj, "amount")?,
+        domain_name: required_str(domain, "name")?,
+        domain_version: required_str(domain, "version")?,
+        domain_chain_id: required_u64(domain, "chainId")?,
+        verifying_contract: required_str(domain, "verifyingContract")?,
+        signatures: parsed_sigs,
+        threshold: required_u64(obj, "threshold")?,
+        status,
+        confirmations_current: current,
+        confirmations_required: required_u64(confirmations, "required")?,
+        claimed_tx,
+    })
+}
+
+/// Parse `GET /api/claims/:evmAddress`.
+pub fn parse_board_claims_page(
+    value: &serde_json::Value,
+) -> Result<(String, Vec<BoardClaim>, u64, Option<String>), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "claims response is not an object".to_string())?;
+    let address = required_str(obj, "address")?;
+    let limit = required_u64(obj, "limit")?;
+    let next = match obj.get("nextCursor") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "nextCursor must be a string or null".to_string())?
+                .to_string(),
+        ),
+        None => return Err("claims response is missing nextCursor".to_string()),
+    };
+    let items = obj
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "claims response is missing items".to_string())?;
+    let mut claims = Vec::new();
+    for item in items {
+        claims.push(parse_board_claim(item)?);
+    }
+    Ok((address, claims, limit, next))
+}
+
+/// Reject a board claim whose format, domain, or chain ids do not match the pinned deployment.
+pub fn validate_board_claim(claim: &BoardClaim, pinned: &PinnedClaim) -> Result<(), String> {
+    if claim.format != BOARD_FORMAT {
+        return Err("claim format is not eip712-claim-v1".to_string());
+    }
+    if claim.domain_name != "WrappedBBC" || claim.domain_version != "1" {
+        return Err("claim domain does not match WrappedBBC version 1".to_string());
+    }
+    if claim.domain_chain_id != pinned.chain_id {
+        return Err("claim domain chain id does not match the pinned Base network".to_string());
+    }
+    if !claim
+        .verifying_contract
+        .eq_ignore_ascii_case(&pinned.verifying_contract)
+    {
+        return Err("claim verifying contract does not match the pinned token".to_string());
+    }
+    if claim.bbc_chain_id != pinned.bbc_chain_id {
+        return Err("claim BBC chain id does not match the pinned chain".to_string());
+    }
+    if !claim.bbc_vault.eq_ignore_ascii_case(&pinned.bbc_vault) {
+        return Err("claim vault does not match the pinned vault".to_string());
+    }
+    Ok(())
+}
+
+/// Verify board signatures and return the first `threshold` entries, still sorted by signer.
+pub fn submit_board_signatures(
+    claim: &BoardClaim,
+    operators: &[[u8; 20]],
+) -> Result<Vec<RecoveredSig>, String> {
+    if claim.status != "ready" {
+        return Err("claim is not ready".to_string());
+    }
+    let threshold = usize::try_from(claim.threshold).unwrap_or(0);
+    if threshold == 0 || claim.signatures.len() < threshold {
+        return Err("claim does not have threshold signatures".to_string());
+    }
+    let token = parse_evm_address(&claim.verifying_contract)?;
+    let msg = ClaimMessage {
+        bbc_chain_id: claim.bbc_chain_id,
+        bbc_vault: parse_bytes32(&claim.bbc_vault)?,
+        bbc_tx_id: parse_bytes32(&claim.bbc_tx_id)?,
+        bbc_event_index: claim.bbc_event_index,
+        lock_nonce: claim
+            .lock_nonce
+            .parse::<u64>()
+            .map_err(|_| "lockNonce is not a uint64".to_string())?,
+        to: parse_evm_address(&claim.to)?,
+        amount: claim
+            .amount
+            .parse::<u128>()
+            .map_err(|_| "amount is not base units".to_string())?,
+    };
+    let digest = claim_digest(claim.domain_chain_id, &token, &msg);
+    let mut recovered = Vec::new();
+    let mut prev: Option<[u8; 20]> = None;
+    for item in &claim.signatures {
+        let bytes = hex::decode(item.signature.trim_start_matches("0x"))
+            .map_err(|_| "signature is not hex".to_string())?;
+        let signer = recover_signer(&digest, &bytes)?;
+        let listed = parse_evm_address(&item.signer)?;
+        if signer != listed {
+            return Err("signature signer does not match the recovered address".to_string());
+        }
+        if !operators.iter().any(|op| op == &signer) {
+            return Err("signature is not from a known operator".to_string());
+        }
+        if let Some(prev_signer) = prev
+            && signer <= prev_signer
+        {
+            return Err("board signatures are not strictly ascending by signer".to_string());
+        }
+        prev = Some(signer);
+        recovered.push(RecoveredSig {
+            signer,
+            signature: bytes,
+        });
+    }
+    recovered.truncate(threshold);
+    Ok(recovered)
+}
+
+fn required_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String, String> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("claim is missing {key}"))
+}
+
+fn required_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u64, String> {
+    obj.get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("claim is missing {key}"))
+}
+
+fn required_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u32, String> {
+    let n = required_u64(obj, key)?;
+    u32::try_from(n).map_err(|_| format!("{key} is out of range"))
+}
+
+/// EIP-55 checksum for a 20-byte address.
+pub fn eip55_address(addr: &[u8; 20]) -> String {
+    let lower = hex::encode(addr);
+    let hash = keccak256(lower.as_bytes());
+    let mut out = String::from("0x");
+    for (i, ch) in lower.chars().enumerate() {
+        let nibble = hash.get(i / 2).copied().unwrap_or(0);
+        let hi = if i % 2 == 0 {
+            nibble >> 4
+        } else {
+            nibble & 0x0f
+        };
+        if ch.is_ascii_alphabetic() && hi >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
     out
 }
 
-fn collect_claim_signatures(value: &serde_json::Value, out: &mut Vec<ClaimSignature>) {
-    if let Some(arr) = value.as_array() {
-        for item in arr {
-            collect_claim_signatures(item, out);
-        }
-        return;
+/// Read paths on the public signature board. `/api/sigs` is upload-only.
+pub fn signature_board_claim_url(base: &str, claim_id_hex: &str) -> String {
+    format!(
+        "{}/api/claim/{}",
+        base.trim().trim_end_matches('/'),
+        claim_id_hex
+    )
+}
+
+pub fn signature_board_claims_url(
+    base: &str,
+    evm_address: &str,
+    limit: Option<u64>,
+    cursor: Option<&str>,
+    status: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{}/api/claims/{}",
+        base.trim().trim_end_matches('/'),
+        evm_address
+    );
+    let mut parts = Vec::new();
+    if let Some(limit) = limit {
+        parts.push(format!("limit={limit}"));
     }
-    let Some(obj) = value.as_object() else {
-        return;
-    };
-    if let Some(sig) = obj
-        .get("signature")
-        .or_else(|| obj.get("sig"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        out.push(ClaimSignature {
-            signer: obj
-                .get("signer")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            signature: sig.to_string(),
-        });
+    if let Some(cursor) = cursor.filter(|s| !s.is_empty()) {
+        parts.push(format!("cursor={cursor}"));
     }
-    for key in ["signatures", "items", "data", "claims", "claim"] {
-        if let Some(child) = obj.get(key) {
-            collect_claim_signatures(child, out);
-        }
+    if let Some(status) = status.filter(|s| !s.is_empty()) {
+        parts.push(format!("status={status}"));
+    }
+    if !parts.is_empty() {
+        url.push('?');
+        url.push_str(&parts.join("&"));
+    }
+    url
+}
+
+/// `manualReview` on relayer `/status` is a count, or `{count, alert}`.
+pub fn manual_review_count(status: &serde_json::Value) -> u64 {
+    let value = status
+        .get("manualReview")
+        .or_else(|| status.get("data").and_then(|d| d.get("manualReview")));
+    match value {
+        Some(v) if v.as_u64().is_some() => v.as_u64().unwrap_or(0),
+        Some(v) => v.get("count").and_then(|c| c.as_u64()).unwrap_or(0),
+        None => 0,
     }
 }
 
-/// Read paths on the public signature board. `/api/sigs` is upload-only.
-pub fn signature_board_urls(base: &str, evm_address: &str, claim_id_hex: &str) -> Vec<String> {
-    let root = base.trim().trim_end_matches('/');
-    if root.is_empty() {
-        return Vec::new();
+pub fn decode_vault_released(output_hex: &str) -> Result<bool, String> {
+    let bytes = decode_view_bytes(output_hex)?;
+    if bytes.len() != 1 {
+        return Err("released view returned an unexpected length".to_string());
     }
-    let mut urls = Vec::new();
-    if !evm_address.is_empty() {
-        urls.push(format!("{root}/api/claims/{evm_address}"));
-    }
-    if !claim_id_hex.is_empty() {
-        urls.push(format!("{root}/api/claim/{claim_id_hex}"));
-    }
-    urls
+    Ok(bytes.first().copied().unwrap_or(0) != 0)
 }
 
 /// Sign a digest with a 32-byte test key. Used only by mock mode and unit tests.
@@ -1623,34 +2052,157 @@ mod tests {
         }
     }
 
+    fn board_test_vector() -> serde_json::Value {
+        serde_json::json!({
+            "format": "eip712-claim-v1",
+            "claimId": "0x729a52d3615aaf5465e9bc938bf65c128bdf72abd751cbe4c0c1ac724a02d3f2",
+            "bbcChainId": 3149922305u32,
+            "bbcVault": "0xabababababababababababababababababababababababababababababababab",
+            "bbcTxId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "bbcEventIndex": 0,
+            "lockNonce": "42",
+            "to": "0x2222222222222222222222222222222222222222",
+            "amount": "10000000000000000000",
+            "domain": {
+                "name": "WrappedBBC",
+                "version": "1",
+                "chainId": 84532,
+                "verifyingContract": "0x1111111111111111111111111111111111111111"
+            },
+            "signatures": [
+                {
+                    "signer": "0x123ABAF7a75FE084F7F5Bf8dd7e3e6D9E6027B3b",
+                    "signature": "0x5768dc3f5f699b02177194fd742fd9576d20dc263d43fd6f7c542f74228cf81877199309f0eae6548d550b965d3419d9666990af9427cdd0a7019d386866e33c1c"
+                },
+                {
+                    "signer": "0x9B11740EA6d46b9176B1eBB69a1672BE9c2c63d8",
+                    "signature": "0x9e328ae85f0ea6a540bee4d93d88c5e2e34eacc71f56010dadb404f751e327c830e998e190f5010d9d984c84b57256ad67ac6441674944a8cc7118a9b14dc68e1c"
+                }
+            ],
+            "threshold": 2,
+            "status": "ready",
+            "confirmations": { "current": 120, "required": 120 },
+            "claimedTx": null
+        })
+    }
+
+    fn pinned_test_claim() -> PinnedClaim {
+        PinnedClaim {
+            chain_id: BASE_SEPOLIA_CHAIN_ID,
+            verifying_contract: TEST_VECTOR_VERIFYING_CONTRACT.to_string(),
+            bbc_chain_id: BBC_MAINNET_CHAIN_ID,
+            bbc_vault: "0xabababababababababababababababababababababababababababababababab"
+                .to_string(),
+        }
+    }
+
     #[test]
-    fn signature_board_parser_accepts_status_api_fields() {
-        let parsed = parse_claim_signatures(&serde_json::json!({
-            "signatures": {
-                "items": [
-                    { "signer": "0x123ABAF7a75FE084F7F5Bf8dd7e3e6D9E6027B3b", "signature": "0xabc" },
-                    { "sig": "0xdef" }
-                ]
-            }
-        }));
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].signature, "0xabc");
-        assert_eq!(parsed[1].signature, "0xdef");
-        let urls = signature_board_urls(
-            "https://bridge.blazarforce.net/",
-            "0x2222222222222222222222222222222222222222",
-            "0x729a52d3615aaf5465e9bc938bf65c128bdf72abd751cbe4c0c1ac724a02d3f2",
+    fn signature_board_test_vector_submits_first_threshold_sigs() {
+        let claim = parse_board_claim(&board_test_vector()).unwrap();
+        validate_board_claim(&claim, &pinned_test_claim()).unwrap();
+        let ops = test_operator_addresses().unwrap();
+        assert_eq!(
+            eip55_address(&ops[0]),
+            "0x123ABAF7a75FE084F7F5Bf8dd7e3e6D9E6027B3b"
         );
         assert_eq!(
-            urls,
-            vec![
-                "https://bridge.blazarforce.net/api/claims/0x2222222222222222222222222222222222222222"
-                    .to_string(),
-                "https://bridge.blazarforce.net/api/claim/0x729a52d3615aaf5465e9bc938bf65c128bdf72abd751cbe4c0c1ac724a02d3f2"
-                    .to_string()
-            ]
+            eip55_address(&ops[1]),
+            "0x9B11740EA6d46b9176B1eBB69a1672BE9c2c63d8"
         );
-        assert!(urls.iter().all(|u| !u.contains("/api/sigs")));
+        let submitted = submit_board_signatures(&claim, &ops).unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert!(submitted[0].signer < submitted[1].signer);
+        let mut wrong_chain = board_test_vector();
+        wrong_chain["domain"]["chainId"] = serde_json::json!(8453);
+        let bad = parse_board_claim(&wrong_chain).unwrap();
+        assert!(
+            validate_board_claim(&bad, &pinned_test_claim())
+                .unwrap_err()
+                .contains("chain id")
+        );
+        let mut wrong_format = board_test_vector();
+        wrong_format["format"] = serde_json::json!("other");
+        assert!(parse_board_claim(&wrong_format).is_err());
+        let page = parse_board_claims_page(&serde_json::json!({
+            "address": "0x2222222222222222222222222222222222222222",
+            "items": [],
+            "limit": 20,
+            "nextCursor": null
+        }))
+        .unwrap();
+        assert!(page.1.is_empty());
+        assert_eq!(page.2, 20);
+        let err = parse_board_error(&serde_json::json!({
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "Claim not found.",
+                "requestId": "req_7f3a9c21"
+            }
+        }))
+        .unwrap();
+        assert_eq!(err.0, "NOT_FOUND");
+        let claim_url =
+            signature_board_claim_url("https://bridge.blazarforce.net/", TEST_VECTOR_CLAIM_ID);
+        let list_url = signature_board_claims_url(
+            "https://bridge.blazarforce.net/",
+            "0x2222222222222222222222222222222222222222",
+            Some(20),
+            None,
+            Some("ready"),
+        );
+        assert!(claim_url.ends_with(&format!("/api/claim/{TEST_VECTOR_CLAIM_ID}")));
+        assert!(list_url.contains(
+            "/api/claims/0x2222222222222222222222222222222222222222?limit=20&status=ready"
+        ));
+        assert!(!claim_url.contains("/api/sigs"));
+        assert!(!list_url.contains("/api/sigs"));
+    }
+
+    #[test]
+    fn three_board_signatures_submit_the_first_threshold() {
+        let mut value = board_test_vector();
+        let digest = claim_digest(BASE_SEPOLIA_CHAIN_ID, &vector_contract(), &vector_message());
+        let third = sign_digest(&test_secret_u16(0x1003), &digest).unwrap();
+        let third_addr = {
+            let key = SigningKey::from_slice(&test_secret_u16(0x1003)).unwrap();
+            eip55_address(&eth_address_from_verifying_key(key.verifying_key()))
+        };
+        value["signatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "signer": third_addr,
+                "signature": format!("0x{}", hex::encode(third))
+            }));
+        let mut claim = parse_board_claim(&value).unwrap();
+        claim
+            .signatures
+            .sort_by_key(|s| parse_evm_address(&s.signer).unwrap_or([0u8; 20]));
+        let mut ops = test_operator_addresses().unwrap().to_vec();
+        ops.push(parse_evm_address(&third_addr).unwrap());
+        let submitted = submit_board_signatures(&claim, &ops).unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(
+            format!("0x{}", hex::encode(submitted[0].signer)),
+            claim.signatures[0].signer.to_ascii_lowercase()
+        );
+    }
+
+    #[test]
+    fn released_view_and_manual_review_parse() {
+        assert_eq!(decode_vault_released("01").ok(), Some(true));
+        assert_eq!(decode_vault_released("00").ok(), Some(false));
+        assert!(decode_vault_released("0001").is_err());
+        assert_eq!(
+            manual_review_count(&serde_json::json!({ "manualReview": 2 })),
+            2
+        );
+        assert_eq!(
+            manual_review_count(
+                &serde_json::json!({ "manualReview": { "count": 1, "alert": true } })
+            ),
+            1
+        );
     }
 
     #[test]
