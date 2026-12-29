@@ -2,6 +2,8 @@
 
 mod addr;
 mod api;
+mod bridge;
+mod bridge_api;
 mod codec;
 mod create_pack;
 mod db;
@@ -47,11 +49,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut demo = env::var("BBC_NFT_DEMO")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
+    let mut bridge_flag = false;
+    let mut bridge_mock = false;
 
     let mut i = 1usize;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--bridge" => bridge_flag = true,
+            "--bridge-mock" => {
+                bridge_flag = true;
+                bridge_mock = true;
+            }
             "--bind" => {
                 i = i.saturating_add(1);
                 if let Some(v) = args.get(i) {
@@ -168,6 +177,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         offers_contract,
         ipfs_gateway,
         explorer_base_url: crate::api::normalize_explorer_base_url(&explorer_base_url),
+        bridge: crate::bridge::BridgeConfig::from_env(
+            bridge_flag,
+            bridge_mock,
+            crate::api::normalize_explorer_base_url(&explorer_base_url),
+        ),
+        mock_bridge: crate::bridge::MockBridge::new(),
     };
 
     let app = build_router(state);

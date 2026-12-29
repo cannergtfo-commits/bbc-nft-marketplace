@@ -31,6 +31,9 @@ const APP_JS: &str = include_str!("../../../web/app.js");
 const MINT_ART_JS: &str = include_str!("../../../web/mint-art.js");
 const CREATE_PACK_JS: &str = include_str!("../../../web/create-pack.js");
 const CREATE_WIZARD_JS: &str = include_str!("../../../web/create-wizard.js");
+const BRIDGE_JS: &str = include_str!("../../../web/bridge.js");
+const BRIDGE_CRYPTO_JS: &str = include_str!("../../../web/bridge-crypto.js");
+const NOBLE_BRIDGE_JS: &str = include_str!("../../../web/vendor/noble-bridge.js");
 const LAUNCH_WASM: &[u8] = include_bytes!("../../../web/contracts/bbc_nft_launch.wasm");
 pub const LAUNCH_CODE_HASH: &str =
     "b773b0bb1c26b25b08b1f2d71e0bb0e72b586a2c3563648b5743025240260047";
@@ -74,6 +77,8 @@ pub struct AppState {
     pub offers_contract: String,
     pub ipfs_gateway: String,
     pub explorer_base_url: String,
+    pub bridge: crate::bridge::BridgeConfig,
+    pub mock_bridge: crate::bridge::MockBridge,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +158,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mint-art.js", get(serve_mint_art))
         .route("/create-pack.js", get(serve_create_pack))
         .route("/create-wizard.js", get(serve_create_wizard))
+        .route("/bridge.js", get(serve_bridge_js))
+        .route("/bridge-crypto.js", get(serve_bridge_crypto_js))
+        .route("/vendor/noble-bridge.js", get(serve_noble_bridge_js))
         .route("/contracts/bbc_nft_launch.wasm", get(serve_launch_wasm))
         .route("/favicon.ico", get(serve_favicon_ico))
         .route("/favicon.svg", get(serve_favicon_ico))
@@ -170,6 +178,45 @@ pub fn build_router(state: AppState) -> Router {
             get(serve_imperial_banner),
         )
         .route("/og-image.png", get(serve_og_image))
+        .route(
+            "/api/v1/bridge/config",
+            get(crate::bridge_api::bridge_config),
+        )
+        .route(
+            "/api/v1/bridge/status",
+            get(crate::bridge_api::bridge_status),
+        )
+        .route("/api/v1/bridge/locks", get(crate::bridge_api::bridge_locks))
+        .route("/api/v1/bridge/burns", get(crate::bridge_api::bridge_burns))
+        .route("/api/v1/bridge/sigs", get(crate::bridge_api::bridge_sigs))
+        .route(
+            "/api/v1/bridge/bbc-chain",
+            get(crate::bridge_api::bridge_bbc_chain),
+        )
+        .route(
+            "/api/v1/bridge/base-rpc",
+            post(crate::bridge_api::bridge_base_rpc),
+        )
+        .route(
+            "/api/v1/bridge/validate-burn",
+            post(crate::bridge_api::validate_burn),
+        )
+        .route(
+            "/api/v1/bridge/simulate-lock",
+            post(crate::bridge_api::simulate_lock),
+        )
+        .route(
+            "/api/v1/bridge/mock/lock",
+            post(crate::bridge_api::mock_lock),
+        )
+        .route(
+            "/api/v1/bridge/mock/burn",
+            post(crate::bridge_api::mock_burn),
+        )
+        .route(
+            "/api/v1/bridge/mock/claim",
+            post(crate::bridge_api::mock_claim),
+        )
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/collections", get(list_collections))
@@ -379,6 +426,39 @@ async fn serve_create_wizard() -> Response {
             "application/javascript; charset=utf-8",
         )],
         CREATE_WIZARD_JS,
+    )
+        .into_response()
+}
+
+async fn serve_bridge_js() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        BRIDGE_JS,
+    )
+        .into_response()
+}
+
+async fn serve_bridge_crypto_js() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        BRIDGE_CRYPTO_JS,
+    )
+        .into_response()
+}
+
+async fn serve_noble_bridge_js() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        NOBLE_BRIDGE_JS,
     )
         .into_response()
 }
@@ -2478,6 +2558,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -2661,6 +2743,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -2792,6 +2876,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -2853,6 +2939,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
@@ -3099,6 +3187,8 @@ mod tests {
             offers_contract: String::new(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -3202,6 +3292,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -3313,6 +3405,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
@@ -3651,6 +3745,8 @@ mod tests {
             offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
             ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
             explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
         };
         let app = build_router(state);
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
@@ -3744,6 +3840,76 @@ mod tests {
             assert_eq!(r.status(), 200);
         }
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_flag_off_hides_page_and_status() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        let cfg = client
+            .get(format!("{base}/api/v1/bridge/config"))
+            .send()
+            .await;
+        assert!(cfg.is_ok());
+        if let Ok(r) = cfg {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            assert_eq!(body.get("enabled").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(
+                body.get("configured").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+            assert_eq!(
+                body.pointer("/base/chainId").and_then(|v| v.as_u64()),
+                Some(84532)
+            );
+            assert_eq!(
+                body.get("mainnetEnabled").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+        }
+        let status = client
+            .get(format!("{base}/api/v1/bridge/status"))
+            .send()
+            .await;
+        assert!(status.is_ok());
+        if let Ok(r) = status {
+            assert_eq!(r.status(), 404);
+        }
+        let html = client.get(format!("{base}/")).send().await;
+        assert!(html.is_ok());
+        if let Ok(r) = html {
+            let text = r.text().await.unwrap_or_default();
+            assert!(text.contains("id=\"nav-bridge\""));
+            assert!(text.contains("class=\"hidden\""));
+            assert!(!text.contains("id=\"nav-bridge\" class=\"active\""));
+        }
         server.abort();
     }
 }

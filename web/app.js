@@ -3397,6 +3397,7 @@ async function renderAgents() {
 async function route() {
   const hash = location.hash || "#explore";
   destroyMintArt();
+  if (hash !== "#bridge" && typeof window.stopBridgePoll === "function") window.stopBridgePoll();
   document.body.classList.toggle("on-mint", hash === "#mint");
   try {
     if (hash.startsWith("#collection/")) {
@@ -3414,6 +3415,12 @@ async function route() {
       await renderCreate();
     } else if (hash === "#agents") {
       await renderAgents();
+    } else if (hash === "#bridge") {
+      if (typeof window.renderBridge === "function") {
+        await window.renderBridge();
+      } else {
+        await renderExplore();
+      }
     } else if (hash === "#mint") {
       await renderMint();
     } else if (hash.startsWith("#mint/")) {
@@ -3484,6 +3491,10 @@ async function boot() {
     "Mode: " + health.mode + " · Height #" + health.indexed_height + " · Finality: " + health.recommended_confirmations + " blk";
   document.getElementById("footer-hash").textContent =
     "Contract Code Hash: " + shortHex(health.contract_code_hash);
+
+  if (typeof window.loadBridgeNav === "function") {
+    await window.loadBridgeNav();
+  }
 
   window.addEventListener("hashchange", route);
   await route();
