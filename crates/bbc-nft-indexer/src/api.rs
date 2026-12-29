@@ -188,10 +188,29 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/bridge/locks", get(crate::bridge_api::bridge_locks))
         .route("/api/v1/bridge/burns", get(crate::bridge_api::bridge_burns))
-        .route("/api/v1/bridge/sigs", get(crate::bridge_api::bridge_sigs))
+        .route(
+            "/api/v1/bridge/claim/{claim_id}",
+            get(crate::bridge_api::bridge_claim),
+        )
+        .route(
+            "/api/v1/bridge/claims/{evm_address}",
+            get(crate::bridge_api::bridge_claims),
+        )
         .route(
             "/api/v1/bridge/bbc-chain",
             get(crate::bridge_api::bridge_bbc_chain),
+        )
+        .route(
+            "/api/v1/bridge/vault-state",
+            get(crate::bridge_api::bridge_vault_state),
+        )
+        .route(
+            "/api/v1/bridge/vault-votes",
+            get(crate::bridge_api::bridge_vault_votes),
+        )
+        .route(
+            "/api/v1/bridge/release-check",
+            get(crate::bridge_api::bridge_release_check),
         )
         .route(
             "/api/v1/bridge/base-rpc",
@@ -216,6 +235,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/bridge/mock/claim",
             post(crate::bridge_api::mock_claim),
+        )
+        .route(
+            "/api/v1/bridge/mock/manual-review",
+            post(crate::bridge_api::mock_manual_review),
         )
         .route("/api/v1/health", get(health))
         .route("/api/v1/stats", get(stats))

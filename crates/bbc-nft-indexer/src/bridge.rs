@@ -185,7 +185,8 @@ impl BridgeConfig {
                 "vaultHex": self.vault_hex,
             },
             "statusApi": if self.mock { "/api/v1/bridge/status" } else { self.status_api.as_str() },
-            "sigsApi": if self.mock { "/api/v1/bridge/sigs" } else { self.sigs_api.as_str() },
+            "sigsApi": if self.mock { "/api/v1/bridge" } else { self.sigs_api.as_str() },
+            "sigsReadPaths": ["/api/claims/:evmAddress", "/api/claim/:claimId"],
             "buy": {
                 "dexUrl": self.dex_url,
                 "poolAddress": self.pool_address,
@@ -256,6 +257,7 @@ struct MockLock {
     amount: String,
     block_height: u64,
     claimed: bool,
+    claimed_tx: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -270,6 +272,10 @@ struct MockBurn {
     released: bool,
     finalized: bool,
     release_txid: String,
+    release_state: String,
+    receipt_status: String,
+    onchain_released: bool,
+    hold_manual_review: bool,
 }
 
 impl MockBridge {
@@ -289,38 +295,50 @@ impl MockBridge {
             g.bbc_height = g.bbc_height.saturating_add(40);
             g.base_height = g.base_height.saturating_add(2);
             for burn in &mut g.burns {
+                if burn.hold_manual_review || burn.release_state == "manual_review" {
+                    burn.release_state = "manual_review".to_string();
+                    continue;
+                }
                 if !burn.finalized {
                     burn.finalized = true;
-                } else if !burn.released {
-                    if burn.votes == 0 {
-                        burn.votes = 1;
-                    } else if burn.votes == 1 {
-                        burn.votes = 2;
-                        burn.released = true;
-                        burn.release_txid =
-                            "0x1616161616161616161616161616161616161616161616161616161616161616"
-                                .to_string();
-                    }
+                    burn.release_state = "pending".to_string();
+                } else if burn.release_state == "pending" {
+                    burn.votes = 1;
+                    burn.release_state = "sent".to_string();
+                    burn.receipt_status = "pending".to_string();
+                    burn.release_txid =
+                        "0x1616161616161616161616161616161616161616161616161616161616161616"
+                            .to_string();
+                } else if burn.release_state == "sent" && !burn.hold_manual_review {
+                    burn.votes = 2;
+                    burn.release_state = "confirmed".to_string();
+                    burn.receipt_status = "success".to_string();
+                    burn.released = true;
+                    burn.onchain_released = true;
+                } else if burn.hold_manual_review && burn.release_state != "manual_review" {
+                    burn.release_state = "manual_review".to_string();
+                    burn.receipt_status = String::new();
                 }
             }
         }
     }
 
     pub fn status_json(&self, cfg: &BridgeConfig) -> serde_json::Value {
-        let g = self.lock_state().ok();
-        let (paused_token, paused_vault, minted, released, bbc_height, base_height) = g
-            .as_ref()
-            .map(|s| {
-                (
-                    s.paused_token,
-                    s.paused_vault,
-                    s.minted_today,
-                    s.released_today,
-                    s.bbc_height,
-                    s.base_height,
-                )
-            })
-            .unwrap_or((false, false, 0, 0, 0, 0));
+        let (paused_token, paused_vault, minted, released, bbc_height, base_height) = {
+            let g = self.lock_state().ok();
+            g.as_ref()
+                .map(|s| {
+                    (
+                        s.paused_token,
+                        s.paused_vault,
+                        s.minted_today,
+                        s.released_today,
+                        s.bbc_height,
+                        s.base_height,
+                    )
+                })
+                .unwrap_or((false, false, 0, 0, 0, 0))
+        };
         let mint_left = DAILY_LIMIT.saturating_sub(minted);
         let release_left = DAILY_LIMIT.saturating_sub(released);
         serde_json::json!({
@@ -408,7 +426,155 @@ impl MockBridge {
                     "total": 3,
                     "items": []
                 }
+            },
+            "releases": self.release_records(),
+            "releaseStateCounts": self.release_state_counts(),
+            "recentLocks": self.recent_locks(),
+            "manualReview": {
+                "count": self.manual_review_count(),
+                "alert": self.manual_review_count() > 0
             }
+        })
+    }
+
+    fn manual_review_count(&self) -> u64 {
+        manual_review_count(&serde_json::json!({
+            "manualReview": self
+                .lock_state()
+                .ok()
+                .map(|s| {
+                    s.burns
+                        .iter()
+                        .filter(|b| b.release_state == "manual_review")
+                        .count()
+                })
+                .unwrap_or(0)
+        }))
+    }
+
+    fn release_records(&self) -> Vec<serde_json::Value> {
+        self.lock_state()
+            .ok()
+            .map(|s| {
+                s.burns
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "burnId": b.burn_id,
+                            "burnNonce": b.burn_nonce.to_string(),
+                            "state": b.release_state,
+                            "releaseTxids": if b.release_txid.is_empty() {
+                                Vec::<String>::new()
+                            } else {
+                                vec![b.release_txid.clone()]
+                            },
+                            "receiptStatus": if b.receipt_status.is_empty() {
+                                serde_json::Value::Null
+                            } else {
+                                serde_json::json!(b.receipt_status)
+                            },
+                            "submitted": release_is_done(&b.release_state),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn release_state_counts(&self) -> serde_json::Value {
+        let mut counts = serde_json::json!({
+            "pending": 0,
+            "sent": 0,
+            "confirmed": 0,
+            "failed_retryable": 0,
+            "final_already_released": 0,
+            "manual_review": 0
+        });
+        if let Ok(g) = self.lock_state() {
+            for burn in &g.burns {
+                if let Some(n) = counts.get(&burn.release_state).and_then(|v| v.as_u64())
+                    && let Some(slot) = counts.get_mut(&burn.release_state)
+                {
+                    *slot = serde_json::json!(n.saturating_add(1));
+                }
+            }
+        }
+        counts
+    }
+
+    fn recent_locks(&self) -> Vec<serde_json::Value> {
+        self.lock_state()
+            .ok()
+            .map(|s| {
+                s.locks
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "txid": l.bbc_tx_id,
+                            "eventIndex": l.bbc_event_index,
+                            "lockNonce": l.lock_nonce.to_string(),
+                            "to": l.to
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Mock vault views: `paused`, `daily_remaining`, `day_index`.
+    pub fn vault_views_json(&self) -> serde_json::Value {
+        let g = self.lock_state().ok();
+        let paused =
+            resolve_optional_bool(g.as_ref().map(|s| s.paused_vault), None).unwrap_or(false);
+        let released = g.as_ref().map(|s| s.released_today).unwrap_or(0);
+        let height = g.as_ref().map(|s| s.bbc_height).unwrap_or(0);
+        let remaining =
+            resolve_optional_u128(Some(DAILY_LIMIT.saturating_sub(released)), None).unwrap_or(0);
+        serde_json::json!({
+            "ok": true,
+            "source": "mock-vault-views",
+            "paused": paused,
+            "dailyRemaining": remaining.to_string(),
+            "dayIndex": height.checked_div(2_880).unwrap_or(0),
+        })
+    }
+
+    pub fn vault_votes_json(&self, burn_id: &str) -> serde_json::Value {
+        let votes = self
+            .lock_state()
+            .ok()
+            .and_then(|s| {
+                s.burns
+                    .iter()
+                    .find(|b| b.burn_id.eq_ignore_ascii_case(burn_id))
+                    .map(|b| b.votes)
+            })
+            .unwrap_or(0);
+        serde_json::json!({
+            "ok": true,
+            "burnId": burn_id,
+            "count": votes,
+            "required": 2,
+            "matchedBy": "burn_id"
+        })
+    }
+
+    pub fn release_check_json(&self, burn_id: &str) -> serde_json::Value {
+        let onchain = self
+            .lock_state()
+            .ok()
+            .and_then(|s| {
+                s.burns
+                    .iter()
+                    .find(|b| b.burn_id.eq_ignore_ascii_case(burn_id))
+                    .map(|b| b.onchain_released)
+            })
+            .unwrap_or(false);
+        serde_json::json!({
+            "ok": true,
+            "burnId": burn_id,
+            "released": onchain,
+            "source": "released"
         })
     }
 
@@ -427,6 +593,7 @@ impl MockBridge {
             amount: amount.to_string(),
             block_height: height,
             claimed: false,
+            claimed_tx: String::new(),
         });
         Ok(serde_json::json!({
             "txid": tx.trim_start_matches("0x"),
@@ -457,6 +624,10 @@ impl MockBridge {
             released: false,
             finalized: false,
             release_txid: String::new(),
+            release_state: "pending".to_string(),
+            receipt_status: String::new(),
+            onchain_released: false,
+            hold_manual_review: false,
         });
         Ok(serde_json::json!({
             "txHash": tx,
@@ -471,9 +642,28 @@ impl MockBridge {
             return Err("unknown lock".to_string());
         };
         lock.claimed = true;
+        lock.claimed_tx =
+            "0x6666666666666666666666666666666666666666666666666666666666666666".to_string();
         Ok(serde_json::json!({
-            "txHash": "0x6666666666666666666666666666666666666666666666666666666666666666",
+            "txHash": lock.claimed_tx,
             "lockNonce": lock_nonce.to_string()
+        }))
+    }
+
+    /// Hold the latest burn for operator review. Mock only.
+    pub fn hold_latest_burn_for_review(&self) -> Result<serde_json::Value, String> {
+        let mut g = self.lock_state()?;
+        let Some(burn) = g.burns.last_mut() else {
+            return Err("no burn to review".to_string());
+        };
+        burn.hold_manual_review = true;
+        burn.finalized = true;
+        burn.release_state = "manual_review".to_string();
+        burn.released = false;
+        burn.onchain_released = false;
+        Ok(serde_json::json!({
+            "burnId": burn.burn_id,
+            "releaseState": burn.release_state
         }))
     }
 
@@ -501,15 +691,74 @@ impl MockBridge {
         serde_json::json!({ "items": items, "nextCursor": null })
     }
 
-    pub fn sigs_json(
+    pub fn board_claim_json(
         &self,
         cfg: &BridgeConfig,
-        lock_nonce: u64,
+        claim_id_hex: &str,
     ) -> Result<serde_json::Value, String> {
         let g = self.lock_state()?;
-        let Some(lock) = g.locks.iter().find(|l| l.lock_nonce == lock_nonce) else {
-            return Err("lock not found".to_string());
-        };
+        let height = g.bbc_height;
+        for lock in &g.locks {
+            let tx = parse_bytes32(&lock.bbc_tx_id)?;
+            let id = format!("0x{}", hex::encode(claim_id(&tx, lock.bbc_event_index)));
+            if id.eq_ignore_ascii_case(claim_id_hex) {
+                return self.board_claim_for_lock(cfg, lock, height);
+            }
+        }
+        Err("NOT_FOUND".to_string())
+    }
+
+    pub fn board_claims_json(
+        &self,
+        cfg: &BridgeConfig,
+        address: &str,
+        limit: u64,
+        cursor: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let g = self.lock_state()?;
+        let height = g.bbc_height;
+        let mut locks: Vec<&MockLock> = g
+            .locks
+            .iter()
+            .filter(|l| l.to.eq_ignore_ascii_case(address))
+            .collect();
+        locks.sort_by_key(|lock| std::cmp::Reverse(lock.lock_nonce));
+        let after = cursor.and_then(|c| c.parse::<u64>().ok());
+        let mut items = Vec::new();
+        let mut next_cursor = serde_json::Value::Null;
+        for lock in locks {
+            if let Some(after_nonce) = after
+                && lock.lock_nonce >= after_nonce
+            {
+                continue;
+            }
+            let claim = self.board_claim_for_lock(cfg, lock, height)?;
+            if let Some(want) = status
+                && claim.get("status").and_then(|v| v.as_str()) != Some(want)
+            {
+                continue;
+            }
+            if items.len() as u64 >= limit {
+                next_cursor = serde_json::json!(lock.lock_nonce.saturating_add(1).to_string());
+                break;
+            }
+            items.push(claim);
+        }
+        Ok(serde_json::json!({
+            "address": address,
+            "items": items,
+            "limit": limit,
+            "nextCursor": next_cursor
+        }))
+    }
+
+    fn board_claim_for_lock(
+        &self,
+        cfg: &BridgeConfig,
+        lock: &MockLock,
+        bbc_height: u64,
+    ) -> Result<serde_json::Value, String> {
         let token = parse_evm_address(&cfg.token_address)?;
         let vault = parse_bytes32(&cfg.vault_hex)?;
         let tx = parse_bytes32(&lock.bbc_tx_id)?;
@@ -532,6 +781,14 @@ impl MockBridge {
         let s1 = sign_digest(&test_secret_u16(0x1002), &digest)?;
         let ops = test_operator_addresses()?;
         let sorted = verify_and_sort_claim_sigs(&digest, &[s0, s1], &ops)?;
+        let current = bbc_height.saturating_sub(lock.block_height);
+        let status = if lock.claimed {
+            "claimed"
+        } else if sorted.len() >= CLAIM_THRESHOLD {
+            "ready"
+        } else {
+            "pending"
+        };
         let sig_bytes: Vec<Vec<u8>> = sorted.iter().map(|s| s.signature.clone()).collect();
         let _ = encode_claim_call(
             &tx,
@@ -542,24 +799,36 @@ impl MockBridge {
             &sig_bytes,
         )?;
         let _ = encode_burn_to_bbc(&vault, amount);
-        let _ = claim_id(&tx, lock.bbc_event_index);
-        let items: Vec<serde_json::Value> = sorted
+        let signatures: Vec<serde_json::Value> = sorted
             .iter()
             .map(|s| {
                 serde_json::json!({
-                    "signer": format!("0x{}", hex::encode(s.signer)),
+                    "signer": eip55_address(&s.signer),
                     "signature": format!("0x{}", hex::encode(&s.signature))
                 })
             })
             .collect();
         Ok(serde_json::json!({
-            "format": "eip712-claim-v1",
-            "lockNonce": lock.lock_nonce.to_string(),
+            "format": BOARD_FORMAT,
+            "claimId": format!("0x{}", hex::encode(claim_id(&tx, lock.bbc_event_index))),
+            "bbcChainId": cfg.bbc_chain_id,
+            "bbcVault": cfg.vault_hex,
             "bbcTxId": lock.bbc_tx_id,
             "bbcEventIndex": lock.bbc_event_index,
-            "to": lock.to,
+            "lockNonce": lock.lock_nonce.to_string(),
+            "to": eip55_address(&to),
             "amount": lock.amount,
-            "signatures": items
+            "domain": {
+                "name": "WrappedBBC",
+                "version": "1",
+                "chainId": cfg.base_chain_id,
+                "verifyingContract": eip55_address(&token)
+            },
+            "signatures": signatures,
+            "threshold": CLAIM_THRESHOLD,
+            "status": status,
+            "confirmations": { "current": current, "required": 120 },
+            "claimedTx": if lock.claimed { serde_json::json!(lock.claimed_tx) } else { serde_json::Value::Null }
         }))
     }
 
@@ -668,12 +937,201 @@ fn burn_json(burn: &MockBurn) -> serde_json::Value {
         "burn": { "txHash": burn.tx_hash },
         "baseFinalized": burn.finalized,
         "releaseVotes": { "count": burn.votes, "required": 2 },
-        "release": if burn.released {
+        "releaseState": burn.release_state,
+        "releaseLabel": release_state_label(&burn.release_state),
+        "releaseVerified": release_verified(&burn.release_state, burn.onchain_released),
+        "releaseTxids": if burn.release_txid.is_empty() {
+            Vec::<String>::new()
+        } else {
+            vec![burn.release_txid.clone()]
+        },
+        "receiptStatus": if burn.receipt_status.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(burn.receipt_status)
+        },
+        "submitted": release_is_done(&burn.release_state),
+        "onchainReleased": burn.onchain_released,
+        "release": if release_is_done(&burn.release_state) && burn.onchain_released {
             serde_json::json!({ "transaction": { "txHash": burn.release_txid } })
         } else {
             serde_json::Value::Null
         }
     })
+}
+
+/// True only for terminal successful release states.
+pub fn release_is_done(state: &str) -> bool {
+    matches!(state, "confirmed" | "final_already_released")
+}
+
+/// User-facing wording for a relayer release state.
+pub fn release_state_label(state: &str) -> &'static str {
+    match state {
+        "pending" => "Release is queued. Operators have not submitted a payout yet.",
+        "sent" => "A release transaction was sent and is waiting for a BBC receipt.",
+        "confirmed" => "Release confirmed on BBC.",
+        "failed_retryable" => {
+            "The last release attempt failed and will be retried. Your burn is still waiting."
+        }
+        "final_already_released" => "This burn was already released on BBC.",
+        "manual_review" => {
+            "This release needs operator review before BBC can be paid out. Do not burn again for the same funds."
+        }
+        _ => "Release state is unknown.",
+    }
+}
+
+/// A burn is shown as released only when the relayer reports a terminal success
+/// and the vault view `released(burn_id)` is true.
+pub fn release_verified(state: &str, onchain_released: bool) -> bool {
+    release_is_done(state) && onchain_released
+}
+
+/// Decode a vault view return. BBC contracts return little-endian integers.
+pub fn decode_vault_paused(output_hex: &str) -> Result<bool, String> {
+    let bytes = decode_view_bytes(output_hex)?;
+    match bytes.len() {
+        1 => Ok(bytes.first().copied().unwrap_or(0) != 0),
+        8 => Ok(u64::from_le_bytes(copy_array(&bytes)?) != 0),
+        _ => Err("paused view returned an unexpected length".to_string()),
+    }
+}
+
+pub fn decode_vault_daily_remaining(output_hex: &str) -> Result<u128, String> {
+    let bytes = decode_view_bytes(output_hex)?;
+    if bytes.len() != 16 {
+        return Err("daily_remaining view returned an unexpected length".to_string());
+    }
+    Ok(u128::from_le_bytes(copy_array(&bytes)?))
+}
+
+pub fn decode_vault_day_index(output_hex: &str) -> Result<u64, String> {
+    let bytes = decode_view_bytes(output_hex)?;
+    if bytes.len() != 8 {
+        return Err("day_index view returned an unexpected length".to_string());
+    }
+    Ok(u64::from_le_bytes(copy_array(&bytes)?))
+}
+
+fn decode_view_bytes(output_hex: &str) -> Result<Vec<u8>, String> {
+    let trimmed = output_hex.trim().trim_start_matches("0x");
+    hex::decode(trimmed).map_err(|_| "vault view output is not hex".to_string())
+}
+
+fn copy_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], String> {
+    let mut out = [0u8; N];
+    let src = bytes
+        .get(..N)
+        .ok_or_else(|| "view output is too short".to_string())?;
+    out.copy_from_slice(src);
+    Ok(out)
+}
+
+/// Prefer on-chain vault views; if a view call failed, use the advisory status value.
+pub fn resolve_optional_bool(onchain: Option<bool>, advisory: Option<bool>) -> Option<bool> {
+    onchain.or(advisory)
+}
+
+pub fn resolve_optional_u128(onchain: Option<u128>, advisory: Option<u128>) -> Option<u128> {
+    onchain.or(advisory)
+}
+
+/// Decoded `VaultVote` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultVote {
+    pub kind: u8,
+    pub operator: u8,
+    pub votes: u8,
+    pub burn_id: Option<[u8; 32]>,
+}
+
+/// Release votes are 35 bytes and include `burn_id`. Pause/unpause votes stay 3 bytes.
+pub fn decode_vault_vote(data: &[u8]) -> Result<VaultVote, String> {
+    let kind = *data
+        .first()
+        .ok_or_else(|| "VaultVote is empty".to_string())?;
+    let operator = *data
+        .get(1)
+        .ok_or_else(|| "VaultVote is missing operator".to_string())?;
+    let votes = *data
+        .get(2)
+        .ok_or_else(|| "VaultVote is missing votes".to_string())?;
+    if kind == 1 {
+        if data.len() != 35 {
+            return Err("release VaultVote must be 35 bytes".to_string());
+        }
+        let mut burn_id = [0u8; 32];
+        let src = data
+            .get(3..35)
+            .ok_or_else(|| "release VaultVote missing burn_id".to_string())?;
+        burn_id.copy_from_slice(src);
+        Ok(VaultVote {
+            kind,
+            operator,
+            votes,
+            burn_id: Some(burn_id),
+        })
+    } else if data.len() == 3 {
+        Ok(VaultVote {
+            kind,
+            operator,
+            votes,
+            burn_id: None,
+        })
+    } else {
+        Err("pause VaultVote must be 3 bytes".to_string())
+    }
+}
+
+/// Count release votes for one burn from `VaultVote` payloads. Pause votes are ignored.
+pub fn count_release_votes(events: &[Vec<u8>], burn_id: &[u8; 32]) -> u32 {
+    let mut mask = 0u8;
+    for data in events {
+        let Ok(vote) = decode_vault_vote(data) else {
+            continue;
+        };
+        if vote.kind != 1 {
+            continue;
+        }
+        if vote.burn_id.as_ref() == Some(burn_id) {
+            mask |= vote.votes;
+        }
+    }
+    mask.count_ones()
+}
+
+/// Find a lock txid and event index from relayer `recentLocks`.
+pub fn find_recent_lock(
+    recent: &[serde_json::Value],
+    lock_nonce: &str,
+    to: &str,
+) -> Option<(String, u32)> {
+    for item in recent {
+        let nonce = item.get("lockNonce").and_then(|v| v.as_str()).unwrap_or("");
+        let recipient = item.get("to").and_then(|v| v.as_str()).unwrap_or("");
+        let matches_nonce = !lock_nonce.is_empty() && nonce == lock_nonce;
+        let matches_to = nonce.is_empty() && !to.is_empty() && recipient.eq_ignore_ascii_case(to);
+        if !matches_nonce && !matches_to {
+            continue;
+        }
+        let txid = item
+            .get("txid")
+            .or_else(|| item.get("txHash"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if txid.is_empty() {
+            continue;
+        }
+        let event_index = item
+            .get("eventIndex")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        return Some((txid, event_index));
+    }
+    None
 }
 
 /// Keccak-256.
@@ -941,23 +1399,24 @@ pub struct RecoveredSig {
     pub signature: Vec<u8>,
 }
 
-/// Recover, reject duplicates / unknown operators, require exactly 2, sort ascending.
+/// Recover valid known-operator signatures, keep exactly 2, sort ascending.
+/// Extra valid signatures are ignored. Duplicates and unknown signers are dropped
+/// when at least two distinct valid operators remain; otherwise the call fails.
 pub fn verify_and_sort_claim_sigs(
     digest: &[u8; 32],
     signatures: &[Vec<u8>],
     operators: &[[u8; 20]],
 ) -> Result<Vec<RecoveredSig>, String> {
-    if signatures.len() != CLAIM_THRESHOLD {
-        return Err("claim requires exactly 2 signatures".to_string());
-    }
-    let mut recovered = Vec::with_capacity(CLAIM_THRESHOLD);
+    let mut recovered = Vec::new();
     for sig in signatures {
-        let signer = recover_signer(digest, sig)?;
+        let Ok(signer) = recover_signer(digest, sig) else {
+            continue;
+        };
         if !operators.iter().any(|op| op == &signer) {
-            return Err("signature is not from a known operator".to_string());
+            continue;
         }
         if recovered.iter().any(|r: &RecoveredSig| r.signer == signer) {
-            return Err("duplicate signer".to_string());
+            continue;
         }
         recovered.push(RecoveredSig {
             signer,
@@ -965,14 +1424,377 @@ pub fn verify_and_sort_claim_sigs(
         });
     }
     recovered.sort_by_key(|a| a.signer);
-    if recovered.len() == 2 {
-        let a = recovered.first().map(|r| r.signer);
-        let b = recovered.get(1).map(|r| r.signer);
-        if a >= b {
-            return Err("signers are not strictly ascending".to_string());
-        }
+    if recovered.len() < CLAIM_THRESHOLD {
+        return Err("need at least 2 valid operator signatures".to_string());
+    }
+    recovered.truncate(CLAIM_THRESHOLD);
+    let a = recovered.first().map(|r| r.signer);
+    let b = recovered.get(1).map(|r| r.signer);
+    if a >= b {
+        return Err("signers are not strictly ascending".to_string());
     }
     Ok(recovered)
+}
+
+/// Signature-board claim status.
+pub const BOARD_FORMAT: &str = "eip712-claim-v1";
+
+/// One signature from `GET /api/claim/:claimId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardSignature {
+    pub signer: String,
+    pub signature: String,
+}
+
+/// Exact single-claim response from the signature board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardClaim {
+    pub format: String,
+    pub claim_id: String,
+    pub bbc_chain_id: u32,
+    pub bbc_vault: String,
+    pub bbc_tx_id: String,
+    pub bbc_event_index: u32,
+    pub lock_nonce: String,
+    pub to: String,
+    pub amount: String,
+    pub domain_name: String,
+    pub domain_version: String,
+    pub domain_chain_id: u64,
+    pub verifying_contract: String,
+    pub signatures: Vec<BoardSignature>,
+    pub threshold: u64,
+    pub status: String,
+    pub confirmations_current: Option<u64>,
+    pub confirmations_required: u64,
+    pub claimed_tx: Option<String>,
+}
+
+/// Values the UI pins before trusting a board claim.
+#[derive(Clone, Debug)]
+pub struct PinnedClaim {
+    pub chain_id: u64,
+    pub verifying_contract: String,
+    pub bbc_chain_id: u32,
+    pub bbc_vault: String,
+}
+
+/// Parse the signature-board error object `{error:{code,message,requestId}}`.
+pub fn parse_board_error(value: &serde_json::Value) -> Result<(String, String, String), String> {
+    let err = value
+        .get("error")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "board error is missing error object".to_string())?;
+    let code = err
+        .get("code")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing code".to_string())?;
+    let message = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing message".to_string())?;
+    let request_id = err
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "board error is missing requestId".to_string())?;
+    Ok((
+        code.to_string(),
+        message.to_string(),
+        request_id.to_string(),
+    ))
+}
+
+/// Parse one signature-board claim. Missing or mistyped fields are rejected.
+pub fn parse_board_claim(value: &serde_json::Value) -> Result<BoardClaim, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "claim response is not an object".to_string())?;
+    let format = required_str(obj, "format")?;
+    if format != BOARD_FORMAT {
+        return Err("claim format is not eip712-claim-v1".to_string());
+    }
+    let domain = obj
+        .get("domain")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "claim is missing domain".to_string())?;
+    let signatures = obj
+        .get("signatures")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "claim is missing signatures".to_string())?;
+    let mut parsed_sigs = Vec::new();
+    for item in signatures {
+        let sig = item
+            .as_object()
+            .ok_or_else(|| "signature entry is not an object".to_string())?;
+        parsed_sigs.push(BoardSignature {
+            signer: required_str(sig, "signer")?,
+            signature: required_str(sig, "signature")?,
+        });
+    }
+    let confirmations = obj
+        .get("confirmations")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "claim is missing confirmations".to_string())?;
+    let current = match confirmations.get("current") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "confirmations.current must be an integer or null".to_string())?,
+        ),
+        None => return Err("claim is missing confirmations.current".to_string()),
+    };
+    let claimed_tx = match obj.get("claimedTx") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "claimedTx must be a string or null".to_string())?
+                .to_string(),
+        ),
+        None => return Err("claim is missing claimedTx".to_string()),
+    };
+    let status = required_str(obj, "status")?;
+    if !matches!(status.as_str(), "pending" | "ready" | "claimed") {
+        return Err("claim status is not pending, ready, or claimed".to_string());
+    }
+    Ok(BoardClaim {
+        format,
+        claim_id: required_str(obj, "claimId")?,
+        bbc_chain_id: required_u32(obj, "bbcChainId")?,
+        bbc_vault: required_str(obj, "bbcVault")?,
+        bbc_tx_id: required_str(obj, "bbcTxId")?,
+        bbc_event_index: required_u32(obj, "bbcEventIndex")?,
+        lock_nonce: required_str(obj, "lockNonce")?,
+        to: required_str(obj, "to")?,
+        amount: required_str(obj, "amount")?,
+        domain_name: required_str(domain, "name")?,
+        domain_version: required_str(domain, "version")?,
+        domain_chain_id: required_u64(domain, "chainId")?,
+        verifying_contract: required_str(domain, "verifyingContract")?,
+        signatures: parsed_sigs,
+        threshold: required_u64(obj, "threshold")?,
+        status,
+        confirmations_current: current,
+        confirmations_required: required_u64(confirmations, "required")?,
+        claimed_tx,
+    })
+}
+
+/// Parse `GET /api/claims/:evmAddress`.
+pub fn parse_board_claims_page(
+    value: &serde_json::Value,
+) -> Result<(String, Vec<BoardClaim>, u64, Option<String>), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "claims response is not an object".to_string())?;
+    let address = required_str(obj, "address")?;
+    let limit = required_u64(obj, "limit")?;
+    let next = match obj.get("nextCursor") {
+        Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "nextCursor must be a string or null".to_string())?
+                .to_string(),
+        ),
+        None => return Err("claims response is missing nextCursor".to_string()),
+    };
+    let items = obj
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "claims response is missing items".to_string())?;
+    let mut claims = Vec::new();
+    for item in items {
+        claims.push(parse_board_claim(item)?);
+    }
+    Ok((address, claims, limit, next))
+}
+
+/// Reject a board claim whose format, domain, or chain ids do not match the pinned deployment.
+pub fn validate_board_claim(claim: &BoardClaim, pinned: &PinnedClaim) -> Result<(), String> {
+    if claim.format != BOARD_FORMAT {
+        return Err("claim format is not eip712-claim-v1".to_string());
+    }
+    if claim.domain_name != "WrappedBBC" || claim.domain_version != "1" {
+        return Err("claim domain does not match WrappedBBC version 1".to_string());
+    }
+    if claim.domain_chain_id != pinned.chain_id {
+        return Err("claim domain chain id does not match the pinned Base network".to_string());
+    }
+    if !claim
+        .verifying_contract
+        .eq_ignore_ascii_case(&pinned.verifying_contract)
+    {
+        return Err("claim verifying contract does not match the pinned token".to_string());
+    }
+    if claim.bbc_chain_id != pinned.bbc_chain_id {
+        return Err("claim BBC chain id does not match the pinned chain".to_string());
+    }
+    if !claim.bbc_vault.eq_ignore_ascii_case(&pinned.bbc_vault) {
+        return Err("claim vault does not match the pinned vault".to_string());
+    }
+    Ok(())
+}
+
+/// Verify board signatures and return the first `threshold` entries, still sorted by signer.
+pub fn submit_board_signatures(
+    claim: &BoardClaim,
+    operators: &[[u8; 20]],
+) -> Result<Vec<RecoveredSig>, String> {
+    if claim.status != "ready" {
+        return Err("claim is not ready".to_string());
+    }
+    let threshold = usize::try_from(claim.threshold).unwrap_or(0);
+    if threshold == 0 || claim.signatures.len() < threshold {
+        return Err("claim does not have threshold signatures".to_string());
+    }
+    let token = parse_evm_address(&claim.verifying_contract)?;
+    let msg = ClaimMessage {
+        bbc_chain_id: claim.bbc_chain_id,
+        bbc_vault: parse_bytes32(&claim.bbc_vault)?,
+        bbc_tx_id: parse_bytes32(&claim.bbc_tx_id)?,
+        bbc_event_index: claim.bbc_event_index,
+        lock_nonce: claim
+            .lock_nonce
+            .parse::<u64>()
+            .map_err(|_| "lockNonce is not a uint64".to_string())?,
+        to: parse_evm_address(&claim.to)?,
+        amount: claim
+            .amount
+            .parse::<u128>()
+            .map_err(|_| "amount is not base units".to_string())?,
+    };
+    let digest = claim_digest(claim.domain_chain_id, &token, &msg);
+    let mut recovered = Vec::new();
+    let mut prev: Option<[u8; 20]> = None;
+    for item in &claim.signatures {
+        let bytes = hex::decode(item.signature.trim_start_matches("0x"))
+            .map_err(|_| "signature is not hex".to_string())?;
+        let signer = recover_signer(&digest, &bytes)?;
+        let listed = parse_evm_address(&item.signer)?;
+        if signer != listed {
+            return Err("signature signer does not match the recovered address".to_string());
+        }
+        if !operators.iter().any(|op| op == &signer) {
+            return Err("signature is not from a known operator".to_string());
+        }
+        if let Some(prev_signer) = prev
+            && signer <= prev_signer
+        {
+            return Err("board signatures are not strictly ascending by signer".to_string());
+        }
+        prev = Some(signer);
+        recovered.push(RecoveredSig {
+            signer,
+            signature: bytes,
+        });
+    }
+    recovered.truncate(threshold);
+    Ok(recovered)
+}
+
+fn required_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String, String> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("claim is missing {key}"))
+}
+
+fn required_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u64, String> {
+    obj.get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("claim is missing {key}"))
+}
+
+fn required_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u32, String> {
+    let n = required_u64(obj, key)?;
+    u32::try_from(n).map_err(|_| format!("{key} is out of range"))
+}
+
+/// EIP-55 checksum for a 20-byte address.
+pub fn eip55_address(addr: &[u8; 20]) -> String {
+    let lower = hex::encode(addr);
+    let hash = keccak256(lower.as_bytes());
+    let mut out = String::from("0x");
+    for (i, ch) in lower.chars().enumerate() {
+        let nibble = hash.get(i / 2).copied().unwrap_or(0);
+        let hi = if i % 2 == 0 {
+            nibble >> 4
+        } else {
+            nibble & 0x0f
+        };
+        if ch.is_ascii_alphabetic() && hi >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Read paths on the public signature board. `/api/sigs` is upload-only.
+pub fn signature_board_claim_url(base: &str, claim_id_hex: &str) -> String {
+    format!(
+        "{}/api/claim/{}",
+        base.trim().trim_end_matches('/'),
+        claim_id_hex
+    )
+}
+
+pub fn signature_board_claims_url(
+    base: &str,
+    evm_address: &str,
+    limit: Option<u64>,
+    cursor: Option<&str>,
+    status: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{}/api/claims/{}",
+        base.trim().trim_end_matches('/'),
+        evm_address
+    );
+    let mut parts = Vec::new();
+    if let Some(limit) = limit {
+        parts.push(format!("limit={limit}"));
+    }
+    if let Some(cursor) = cursor.filter(|s| !s.is_empty()) {
+        parts.push(format!("cursor={cursor}"));
+    }
+    if let Some(status) = status.filter(|s| !s.is_empty()) {
+        parts.push(format!("status={status}"));
+    }
+    if !parts.is_empty() {
+        url.push('?');
+        url.push_str(&parts.join("&"));
+    }
+    url
+}
+
+/// `manualReview` on relayer `/status` is a count, or `{count, alert}`.
+pub fn manual_review_count(status: &serde_json::Value) -> u64 {
+    let value = status
+        .get("manualReview")
+        .or_else(|| status.get("data").and_then(|d| d.get("manualReview")));
+    match value {
+        Some(v) if v.as_u64().is_some() => v.as_u64().unwrap_or(0),
+        Some(v) => v.get("count").and_then(|c| c.as_u64()).unwrap_or(0),
+        None => 0,
+    }
+}
+
+pub fn decode_vault_released(output_hex: &str) -> Result<bool, String> {
+    let bytes = decode_view_bytes(output_hex)?;
+    if bytes.len() != 1 {
+        return Err("released view returned an unexpected length".to_string());
+    }
+    Ok(bytes.first().copied().unwrap_or(0) != 0)
 }
 
 /// Sign a digest with a 32-byte test key. Used only by mock mode and unit tests.
@@ -1195,10 +2017,10 @@ mod tests {
         .unwrap();
         let ops = test_operator_addresses().unwrap();
         let dup = verify_and_sort_claim_sigs(&digest, &[sig0.clone(), sig0.clone()], &ops);
-        assert!(dup.unwrap_err().contains("duplicate"));
+        assert!(dup.unwrap_err().contains("at least 2"));
         let stranger = parse_evm_address("0x3333333333333333333333333333333333333333").unwrap();
         let wrong = verify_and_sort_claim_sigs(&digest, &[sig0, sig1], &[ops[0], stranger]);
-        assert!(wrong.unwrap_err().contains("known operator"));
+        assert!(wrong.unwrap_err().contains("at least 2"));
         let one = verify_and_sort_claim_sigs(
             &digest,
             &[hex::decode(
@@ -1207,7 +2029,180 @@ mod tests {
             .unwrap()],
             &ops,
         );
-        assert!(one.unwrap_err().contains("exactly 2"));
+        assert!(one.unwrap_err().contains("at least 2"));
+    }
+
+    #[test]
+    fn three_operator_signatures_select_two_sorted() {
+        let digest = claim_digest(BASE_SEPOLIA_CHAIN_ID, &vector_contract(), &vector_message());
+        let s0 = sign_digest(&test_secret_u16(0x1001), &digest).unwrap();
+        let s1 = sign_digest(&test_secret_u16(0x1002), &digest).unwrap();
+        let s2 = sign_digest(&test_secret_u16(0x1003), &digest).unwrap();
+        let mut ops = test_operator_addresses().unwrap().to_vec();
+        let third = {
+            let key = SigningKey::from_slice(&test_secret_u16(0x1003)).unwrap();
+            eth_address_from_verifying_key(key.verifying_key())
+        };
+        ops.push(third);
+        let sorted = verify_and_sort_claim_sigs(&digest, &[s2, s1, s0], &ops).unwrap();
+        assert_eq!(sorted.len(), 2);
+        assert!(sorted[0].signer < sorted[1].signer);
+        for item in &sorted {
+            assert!(ops.iter().any(|op| op == &item.signer));
+        }
+    }
+
+    fn board_test_vector() -> serde_json::Value {
+        serde_json::json!({
+            "format": "eip712-claim-v1",
+            "claimId": "0x729a52d3615aaf5465e9bc938bf65c128bdf72abd751cbe4c0c1ac724a02d3f2",
+            "bbcChainId": 3149922305u32,
+            "bbcVault": "0xabababababababababababababababababababababababababababababababab",
+            "bbcTxId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "bbcEventIndex": 0,
+            "lockNonce": "42",
+            "to": "0x2222222222222222222222222222222222222222",
+            "amount": "10000000000000000000",
+            "domain": {
+                "name": "WrappedBBC",
+                "version": "1",
+                "chainId": 84532,
+                "verifyingContract": "0x1111111111111111111111111111111111111111"
+            },
+            "signatures": [
+                {
+                    "signer": "0x123ABAF7a75FE084F7F5Bf8dd7e3e6D9E6027B3b",
+                    "signature": "0x5768dc3f5f699b02177194fd742fd9576d20dc263d43fd6f7c542f74228cf81877199309f0eae6548d550b965d3419d9666990af9427cdd0a7019d386866e33c1c"
+                },
+                {
+                    "signer": "0x9B11740EA6d46b9176B1eBB69a1672BE9c2c63d8",
+                    "signature": "0x9e328ae85f0ea6a540bee4d93d88c5e2e34eacc71f56010dadb404f751e327c830e998e190f5010d9d984c84b57256ad67ac6441674944a8cc7118a9b14dc68e1c"
+                }
+            ],
+            "threshold": 2,
+            "status": "ready",
+            "confirmations": { "current": 120, "required": 120 },
+            "claimedTx": null
+        })
+    }
+
+    fn pinned_test_claim() -> PinnedClaim {
+        PinnedClaim {
+            chain_id: BASE_SEPOLIA_CHAIN_ID,
+            verifying_contract: TEST_VECTOR_VERIFYING_CONTRACT.to_string(),
+            bbc_chain_id: BBC_MAINNET_CHAIN_ID,
+            bbc_vault: "0xabababababababababababababababababababababababababababababababab"
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn signature_board_test_vector_submits_first_threshold_sigs() {
+        let claim = parse_board_claim(&board_test_vector()).unwrap();
+        validate_board_claim(&claim, &pinned_test_claim()).unwrap();
+        let ops = test_operator_addresses().unwrap();
+        assert_eq!(
+            eip55_address(&ops[0]),
+            "0x123ABAF7a75FE084F7F5Bf8dd7e3e6D9E6027B3b"
+        );
+        assert_eq!(
+            eip55_address(&ops[1]),
+            "0x9B11740EA6d46b9176B1eBB69a1672BE9c2c63d8"
+        );
+        let submitted = submit_board_signatures(&claim, &ops).unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert!(submitted[0].signer < submitted[1].signer);
+        let mut wrong_chain = board_test_vector();
+        wrong_chain["domain"]["chainId"] = serde_json::json!(8453);
+        let bad = parse_board_claim(&wrong_chain).unwrap();
+        assert!(
+            validate_board_claim(&bad, &pinned_test_claim())
+                .unwrap_err()
+                .contains("chain id")
+        );
+        let mut wrong_format = board_test_vector();
+        wrong_format["format"] = serde_json::json!("other");
+        assert!(parse_board_claim(&wrong_format).is_err());
+        let page = parse_board_claims_page(&serde_json::json!({
+            "address": "0x2222222222222222222222222222222222222222",
+            "items": [],
+            "limit": 20,
+            "nextCursor": null
+        }))
+        .unwrap();
+        assert!(page.1.is_empty());
+        assert_eq!(page.2, 20);
+        let err = parse_board_error(&serde_json::json!({
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "Claim not found.",
+                "requestId": "req_7f3a9c21"
+            }
+        }))
+        .unwrap();
+        assert_eq!(err.0, "NOT_FOUND");
+        let claim_url =
+            signature_board_claim_url("https://bridge.blazarforce.net/", TEST_VECTOR_CLAIM_ID);
+        let list_url = signature_board_claims_url(
+            "https://bridge.blazarforce.net/",
+            "0x2222222222222222222222222222222222222222",
+            Some(20),
+            None,
+            Some("ready"),
+        );
+        assert!(claim_url.ends_with(&format!("/api/claim/{TEST_VECTOR_CLAIM_ID}")));
+        assert!(list_url.contains(
+            "/api/claims/0x2222222222222222222222222222222222222222?limit=20&status=ready"
+        ));
+        assert!(!claim_url.contains("/api/sigs"));
+        assert!(!list_url.contains("/api/sigs"));
+    }
+
+    #[test]
+    fn three_board_signatures_submit_the_first_threshold() {
+        let mut value = board_test_vector();
+        let digest = claim_digest(BASE_SEPOLIA_CHAIN_ID, &vector_contract(), &vector_message());
+        let third = sign_digest(&test_secret_u16(0x1003), &digest).unwrap();
+        let third_addr = {
+            let key = SigningKey::from_slice(&test_secret_u16(0x1003)).unwrap();
+            eip55_address(&eth_address_from_verifying_key(key.verifying_key()))
+        };
+        value["signatures"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "signer": third_addr,
+                "signature": format!("0x{}", hex::encode(third))
+            }));
+        let mut claim = parse_board_claim(&value).unwrap();
+        claim
+            .signatures
+            .sort_by_key(|s| parse_evm_address(&s.signer).unwrap_or([0u8; 20]));
+        let mut ops = test_operator_addresses().unwrap().to_vec();
+        ops.push(parse_evm_address(&third_addr).unwrap());
+        let submitted = submit_board_signatures(&claim, &ops).unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(
+            format!("0x{}", hex::encode(submitted[0].signer)),
+            claim.signatures[0].signer.to_ascii_lowercase()
+        );
+    }
+
+    #[test]
+    fn released_view_and_manual_review_parse() {
+        assert_eq!(decode_vault_released("01").ok(), Some(true));
+        assert_eq!(decode_vault_released("00").ok(), Some(false));
+        assert!(decode_vault_released("0001").is_err());
+        assert_eq!(
+            manual_review_count(&serde_json::json!({ "manualReview": 2 })),
+            2
+        );
+        assert_eq!(
+            manual_review_count(
+                &serde_json::json!({ "manualReview": { "count": 1, "alert": true } })
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1328,6 +2323,13 @@ mod tests {
         let sorted = verify_and_sort_claim_sigs(&digest, &[s1, s0], &ops).unwrap();
         assert_eq!(sorted[0].signer, ops[0]);
         assert!(self_check().is_ok());
+        assert!(release_is_done("confirmed"));
+        assert!(release_is_done("final_already_released"));
+        assert!(!release_is_done("sent"));
+        assert!(!release_verified("confirmed", false));
+        assert!(release_verified("confirmed", true));
+        assert!(release_state_label("manual_review").contains("operator review"));
+        assert!(release_state_label("failed_retryable").contains("retried"));
         let encoded = encode_burn_to_bbc(&msg_vault(), 10 * ONE_BBC);
         assert_eq!(encoded.len(), 68);
         let claim = encode_claim_call(
@@ -1340,6 +2342,96 @@ mod tests {
         )
         .unwrap();
         assert!(claim.len() > 4);
+    }
+
+    #[test]
+    fn vault_views_decode_little_endian() {
+        assert_eq!(decode_vault_paused("01").ok(), Some(true));
+        assert_eq!(decode_vault_paused("00").ok(), Some(false));
+        let remaining = (950 * ONE_BBC).to_le_bytes();
+        assert_eq!(
+            decode_vault_daily_remaining(&hex::encode(remaining)).ok(),
+            Some(950 * ONE_BBC)
+        );
+        assert_eq!(
+            decode_vault_day_index(&hex::encode(3u64.to_le_bytes())).ok(),
+            Some(3)
+        );
+        assert!(decode_vault_paused("zz").is_err());
+        assert_eq!(resolve_optional_bool(None, Some(false)), Some(false));
+        assert_eq!(resolve_optional_bool(Some(true), Some(false)), Some(true));
+        assert_eq!(resolve_optional_u128(None, Some(7)), Some(7));
+    }
+
+    #[test]
+    fn vault_vote_matches_release_by_burn_id() {
+        let burn = [0xabu8; 32];
+        let other = [0xcdu8; 32];
+        let mut release = vec![1, 0, 0b001];
+        release.extend_from_slice(&burn);
+        let mut other_release = vec![1, 1, 0b010];
+        other_release.extend_from_slice(&other);
+        let pause = vec![2, 0, 1];
+        assert_eq!(
+            decode_vault_vote(&release).ok().and_then(|v| v.burn_id),
+            Some(burn)
+        );
+        assert!(
+            decode_vault_vote(&pause)
+                .ok()
+                .and_then(|v| v.burn_id)
+                .is_none()
+        );
+        assert!(decode_vault_vote(&[1, 0, 1]).is_err());
+        let events = vec![release.clone(), other_release, pause];
+        assert_eq!(count_release_votes(&events, &burn), 1);
+        let mut second = vec![1, 2, 0b101];
+        second.extend_from_slice(&burn);
+        assert_eq!(count_release_votes(&[release, second], &burn), 2);
+    }
+
+    #[test]
+    fn recent_locks_supply_txid_and_event_index() {
+        let recent = vec![serde_json::json!({
+            "txid": "0x1111",
+            "eventIndex": 2,
+            "lockNonce": "42",
+            "to": "0x2222222222222222222222222222222222222222"
+        })];
+        let found = find_recent_lock(&recent, "42", "0x2222222222222222222222222222222222222222");
+        assert_eq!(found, Some(("0x1111".to_string(), 2)));
+        assert!(find_recent_lock(&recent, "99", "0x3333").is_none());
+        let two = vec![
+            serde_json::json!({
+                "txid": "0xaaa",
+                "eventIndex": 0,
+                "lockNonce": "42",
+                "to": "0x2222222222222222222222222222222222222222"
+            }),
+            serde_json::json!({
+                "txid": "0xbbb",
+                "eventIndex": 1,
+                "lockNonce": "43",
+                "to": "0x2222222222222222222222222222222222222222"
+            }),
+        ];
+        assert_eq!(
+            find_recent_lock(&two, "43", "0x2222222222222222222222222222222222222222"),
+            Some(("0xbbb".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn mock_status_includes_r1_release_fields() {
+        let mock = MockBridge::new();
+        let cfg = BridgeConfig::default();
+        let status = mock.status_json(&cfg);
+        assert!(status.get("releaseStateCounts").is_some());
+        assert!(status.get("recentLocks").is_some());
+        assert!(status.get("releases").is_some());
+        let views = mock.vault_views_json();
+        assert_eq!(views.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(views.get("dailyRemaining").is_some());
     }
 
     fn msg_vault() -> [u8; 32] {
