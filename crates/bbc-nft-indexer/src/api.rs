@@ -29,6 +29,11 @@ const INDEX_HTML: &str = include_str!("../../../web/index.html");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const APP_JS: &str = include_str!("../../../web/app.js");
 const MINT_ART_JS: &str = include_str!("../../../web/mint-art.js");
+const CREATE_PACK_JS: &str = include_str!("../../../web/create-pack.js");
+const CREATE_WIZARD_JS: &str = include_str!("../../../web/create-wizard.js");
+const LAUNCH_WASM: &[u8] = include_bytes!("../../../web/contracts/bbc_nft_launch.wasm");
+pub const LAUNCH_CODE_HASH: &str =
+    "b773b0bb1c26b25b08b1f2d71e0bb0e72b586a2c3563648b5743025240260047";
 const FAVICON_ICO: &[u8] = include_bytes!("../../../web/brand/favicon.ico");
 const FAVICON_PNG_16: &[u8] = include_bytes!("../../../web/brand/favicon-16.png");
 const FAVICON_PNG_32: &[u8] = include_bytes!("../../../web/brand/favicon-32.png");
@@ -138,7 +143,7 @@ fn lock_err_resp() -> Response {
 
 pub fn build_router(state: AppState) -> Router {
     let csp = HeaderValue::from_static(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:47371; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' http://127.0.0.1:47371 https://ipfs.io https://dweb.link https://cloudflare-ipfs.com https://gateway.pinata.cloud https://arweave.net https://api.pinata.cloud https://rpc.filebase.io; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
     );
     Router::new()
         .route("/", get(serve_index))
@@ -146,6 +151,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/mint-art.js", get(serve_mint_art))
+        .route("/create-pack.js", get(serve_create_pack))
+        .route("/create-wizard.js", get(serve_create_wizard))
+        .route("/contracts/bbc_nft_launch.wasm", get(serve_launch_wasm))
         .route("/favicon.ico", get(serve_favicon_ico))
         .route("/favicon.svg", get(serve_favicon_ico))
         .route("/favicon-16x16.png", get(serve_favicon_16))
@@ -179,6 +187,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/items", get(list_items))
         .route("/api/v1/items/{coll}/{id}", get(get_item))
         .route("/api/v1/mint/status", get(mint_status))
+        .route("/api/v1/mints", get(list_mints))
+        .route("/api/v1/mints/{id}", get(get_launch_mint))
+        .route("/api/v1/create/config", get(create_config))
+        .route("/api/v1/create/validate-uri", post(create_validate_uri))
+        .route("/api/v1/create/encode-init", post(create_encode_init))
+        .route("/api/v1/create/register", post(create_register))
+        .route("/api/v1/create/demo-launch", post(create_demo_launch))
+        .route("/api/v1/chain/simulate", post(chain_simulate))
+        .route("/api/v1/chain/broadcast", post(chain_broadcast))
+        .route("/api/v1/chain/tx/{txid}", get(chain_tx_status))
+        .route("/api/v1/tx/encode/launch-mint", post(tx_launch_mint))
         .route("/api/v1/ipfs/{*path}", get(ipfs_proxy))
         .route("/api/v1/listings", get(list_listings))
         .route("/api/v1/auctions", get(list_auctions))
@@ -338,6 +357,39 @@ async fn serve_mint_art() -> Response {
             "application/javascript; charset=utf-8",
         )],
         MINT_ART_JS,
+    )
+        .into_response()
+}
+
+async fn serve_create_pack() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        CREATE_PACK_JS,
+    )
+        .into_response()
+}
+
+async fn serve_create_wizard() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        CREATE_WIZARD_JS,
+    )
+        .into_response()
+}
+
+async fn serve_launch_wasm() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/wasm"),
+        )],
+        LAUNCH_WASM,
     )
         .into_response()
 }
@@ -1606,6 +1658,433 @@ async fn tx_mint_init(State(st): State<AppState>, Json(req): Json<MintInitReq>) 
     .into_response()
 }
 
+async fn create_config(State(st): State<AppState>) -> Response {
+    let rec = st
+        .db
+        .lock()
+        .ok()
+        .map(|g| g.recommended_confirmations())
+        .unwrap_or(120);
+    let _ = crate::create_pack::self_check();
+    Json(serde_json::json!({
+        "launch_code_hash": LAUNCH_CODE_HASH,
+        "wasm_url": "/contracts/bbc_nft_launch.wasm",
+        "max_supply": crate::create_pack::MAX_SUPPLY,
+        "max_royalty_bps": 2500,
+        "recommended_confirmations": rec,
+        "mode": st.mode,
+        "hosts_media": false,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UriReq {
+    uri: String,
+}
+
+async fn create_validate_uri(Json(req): Json<UriReq>) -> Response {
+    match crate::create_pack::validate_base_uri(&req.uri) {
+        Ok(uri) => Json(serde_json::json!({ "ok": true, "uri": uri })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EncodeInitReq {
+    treasury: String,
+    name: String,
+    base_uri: String,
+    max_supply: u64,
+    royalty_bps: u16,
+    mint_mode: u8,
+    price_bbc: Option<String>,
+    price_base: Option<String>,
+    start_height: Option<u64>,
+    salt_hex: Option<String>,
+}
+
+fn parse_price_base(req_base: Option<&str>, req_bbc: Option<&str>) -> Result<u128, String> {
+    if let Some(b) = req_base {
+        return parse_u128(b);
+    }
+    let bbc = req_bbc.unwrap_or("0").trim();
+    if !bbc.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("invalid price".to_string());
+    }
+    let parts: Vec<&str> = bbc.split('.').collect();
+    let whole = parts
+        .first()
+        .unwrap_or(&"0")
+        .parse::<u128>()
+        .map_err(|_| "invalid price".to_string())?;
+    let frac = parts.get(1).copied().unwrap_or("");
+    if frac.len() > 18 {
+        return Err("invalid price".to_string());
+    }
+    let mut frac_pad = frac.to_string();
+    while frac_pad.len() < 18 {
+        frac_pad.push('0');
+    }
+    let frac_n = if frac_pad.is_empty() {
+        0
+    } else {
+        frac_pad
+            .parse::<u128>()
+            .map_err(|_| "invalid price".to_string())?
+    };
+    whole
+        .checked_mul(ONE_BBC)
+        .and_then(|v| v.checked_add(frac_n))
+        .ok_or_else(|| "price overflow".to_string())
+}
+
+async fn create_encode_init(Json(req): Json<EncodeInitReq>) -> Response {
+    let treasury = match crate::addr::normalize_identity(&req.treasury) {
+        Ok(a) => match parse_hex32(&a.hex) {
+            Ok(b) => b,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        Err(_) => match parse_hex32(&req.treasury) {
+            Ok(b) => b,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+    };
+    let salt = match req.salt_hex.as_deref() {
+        Some(s) => match parse_hex32(s) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        None => {
+            let mut buf = [0u8; 32];
+            if getrandom::getrandom(&mut buf).is_err() {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "rng failure");
+            }
+            buf
+        }
+    };
+    let price = match parse_price_base(req.price_base.as_deref(), req.price_bbc.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let args = match crate::create_pack::encode_launch_init(&crate::create_pack::LaunchInit {
+        treasury: &treasury,
+        mint_price: price,
+        max_supply: req.max_supply,
+        royalty_bps: req.royalty_bps,
+        start_height: req.start_height.unwrap_or(0),
+        mint_mode: req.mint_mode,
+        salt: &salt,
+        name: &req.name,
+        base_uri: &req.base_uri,
+    }) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    Json(EncodedTx {
+        action_type: "DeployContract",
+        module: None,
+        method: None,
+        contract: None,
+        entry: Some("init"),
+        value_base: "0".to_string(),
+        args_hex: hex::encode(&args),
+        to: None,
+        value: Some("0".to_string()),
+        calldata: Some(hex::encode(&args)),
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Deploy bbc-nft-launch with these init args on the deploy transaction (value = 0). BBC runs init inside deploy. Simulate before signing. This encoder never broadcasts.".to_string(),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    contract: String,
+}
+
+async fn create_register(State(st): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
+    let contract = req.contract.trim();
+    if contract.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "contract is required");
+    }
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.register_launch_contract(contract, db.indexed_height()) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "contract": contract })).into_response(),
+        Err(e) => db_err_resp("register", e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DemoLaunchReq {
+    name: String,
+    description: Option<String>,
+    symbol: Option<String>,
+    supply: u64,
+    royalty_bps: u16,
+    mint_mode: u8,
+    price_bbc: Option<String>,
+    start_height: Option<u64>,
+    base_uri: String,
+    creator: Option<String>,
+}
+
+async fn create_demo_launch(
+    State(st): State<AppState>,
+    Json(req): Json<DemoLaunchReq>,
+) -> Response {
+    if st.mode != "demo" {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "demo launch is only available in --demo mode",
+        );
+    }
+    let uri = match crate::create_pack::validate_base_uri(&req.base_uri) {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if req.name.trim().is_empty() || req.name.len() > 32 {
+        return err_resp(StatusCode::BAD_REQUEST, "name must be 1..=32 characters");
+    }
+    let price = match parse_price_base(None, req.price_bbc.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let desc = req.description.unwrap_or_default();
+    let _ = req.symbol;
+    let creator = req.creator.unwrap_or_default();
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.demo_launch_collection(&crate::db::DemoLaunchWrite {
+        name: req.name.trim().to_string(),
+        description: desc,
+        creator,
+        base_uri: uri.clone(),
+        supply: req.supply,
+        royalty_bps: req.royalty_bps,
+        mint_mode: req.mint_mode,
+        price_base: price.to_string(),
+        start_height: req.start_height.unwrap_or(0),
+    }) {
+        Ok((coll, contract)) => Json(serde_json::json!({
+            "ok": true,
+            "collection_id": coll,
+            "mint_contract": contract,
+            "base_uri": uri,
+            "demo": true,
+        }))
+        .into_response(),
+        Err(e) => db_err_resp("demo-launch", e),
+    }
+}
+
+async fn list_mints(State(st): State<AppState>) -> Response {
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.list_active_launches() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("mints", e),
+    }
+}
+
+async fn get_launch_mint(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.launch_status_for_collection(&id) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "mint not found"),
+        Err(e) => db_err_resp("mint", e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SimulateReq {
+    tx: Option<String>,
+    code_hash: Option<String>,
+}
+
+async fn chain_simulate(State(st): State<AppState>, Json(req): Json<SimulateReq>) -> Response {
+    if st.mode == "demo" {
+        return Json(serde_json::json!({
+            "ok": true,
+            "gas_used": 850000,
+            "fee_base": "1200000000000000",
+            "fee_bbc": "0.0012",
+            "demo": true,
+        }))
+        .into_response();
+    }
+    if let Some(hash) = req.code_hash.as_deref()
+        && !hash.is_empty()
+        && hash != LAUNCH_CODE_HASH
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "launch code hash mismatch");
+    }
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    let Some(tx) = req.tx.as_deref().filter(|s| !s.is_empty()) else {
+        // Unsigned deploy quote: estimate fee from a default deploy gas limit.
+        return match rpc_call(&rpc, "bbc_estimateFee", serde_json::json!({ "gas_limit": 4_000_000 })).await
+        {
+            Ok(v) => Json(serde_json::json!({
+                "ok": true,
+                "gas_used": 4000000,
+                "fee_base": v.get("fee_base").or_else(|| v.get("max_fee_base")).cloned().unwrap_or(serde_json::json!("0")),
+                "estimate": v,
+                "note": "Unsigned quote. Sign, then simulate the raw transaction with bbc_simulate before broadcast.",
+            }))
+            .into_response(),
+            Err(_) => Json(serde_json::json!({
+                "ok": true,
+                "gas_used": 4000000,
+                "fee_bbc": "unknown",
+                "note": "RPC fee estimate unavailable; wallet simulation still runs before broadcast.",
+            }))
+            .into_response(),
+        };
+    };
+    match rpc_call(&rpc, "bbc_simulate", serde_json::json!({ "tx": tx })).await {
+        Ok(v) => {
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)
+                || v.get("status").and_then(|x| x.as_str()) == Some("success");
+            Json(serde_json::json!({
+                "ok": ok,
+                "gas_used": v.get("gas_used").cloned().unwrap_or(serde_json::json!(0)),
+                "fee_base": v.get("fee_base").cloned().unwrap_or(serde_json::json!("0")),
+                "simulation": v,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BroadcastReq {
+    tx: String,
+}
+
+async fn chain_broadcast(State(st): State<AppState>, Json(req): Json<BroadcastReq>) -> Response {
+    if st.mode == "demo" {
+        return err_resp(StatusCode::BAD_REQUEST, "demo mode never broadcasts");
+    }
+    if st.mode == "mainnet" {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "this server will not broadcast mainnet transactions",
+        );
+    }
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    match rpc_call(
+        &rpc,
+        "bbc_sendRawTransaction",
+        serde_json::json!({ "tx": req.tx }),
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn chain_tx_status(State(st): State<AppState>, Path(txid): Path<String>) -> Response {
+    if st.mode == "demo" {
+        return Json(serde_json::json!({
+            "txid": txid,
+            "confirmations": 120,
+            "final": true,
+        }))
+        .into_response();
+    }
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    match rpc_call(
+        &rpc,
+        "bbc_getTransaction",
+        serde_json::json!({ "txid": txid }),
+    )
+    .await
+    {
+        Ok(v) => {
+            let conf = v.get("confirmations").and_then(|c| c.as_u64()).unwrap_or(0);
+            let need = st
+                .db
+                .lock()
+                .ok()
+                .map(|g| g.recommended_confirmations())
+                .unwrap_or(120);
+            Json(serde_json::json!({
+                "txid": txid,
+                "confirmations": conf,
+                "recommended_confirmations": need,
+                "final": conf >= need,
+                "tx": v,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LaunchMintReq {
+    contract: String,
+}
+
+async fn tx_launch_mint(Json(req): Json<LaunchMintReq>) -> Response {
+    Json(EncodedTx {
+        action_type: "CallContract",
+        module: None,
+        method: None,
+        contract: Some(req.contract),
+        entry: Some("mint"),
+        value_base: "0".to_string(),
+        args_hex: String::new(),
+        to: None,
+        value: None,
+        calldata: Some(String::new()),
+        derived_collection_id: None,
+        metadata_sha3_hex: None,
+        note: "Public mint on a creator launch contract. Pay the collection mint price. Simulate with bbc_simulate before broadcasting.".to_string(),
+    })
+    .into_response()
+}
+
+async fn rpc_call(
+    url: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method": method, "params": params});
+    let resp = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("rpc transport error: {e}"))?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("rpc json error: {e}"))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!("rpc error: {err}"));
+    }
+    val.get("result")
+        .cloned()
+        .ok_or_else(|| "missing rpc result".to_string())
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2339,7 +2818,7 @@ mod tests {
                 .unwrap_or_default()
                 .to_string();
             assert!(
-                csp.contains("connect-src 'self' http://127.0.0.1:47371;"),
+                csp.contains("connect-src 'self' http://127.0.0.1:47371"),
                 "CSP on {path} must allow the Blazar Wallet Dapp Bridge: {csp}"
             );
             // Every other strict directive is preserved.
@@ -2347,7 +2826,7 @@ mod tests {
                 "default-src 'self';",
                 "script-src 'self';",
                 "style-src 'self' 'unsafe-inline';",
-                "img-src 'self' data:;",
+                "img-src 'self' data: blob: https:;",
                 "object-src 'none';",
                 "base-uri 'self';",
                 "frame-ancestors 'none'",
@@ -3153,6 +3632,116 @@ mod tests {
             if let Some(r) = rejected {
                 assert_eq!(r.status(), 400);
             }
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_wizard_endpoints_validate_and_demo_launch() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let bad = client
+            .post(format!("{base}/api/v1/create/validate-uri"))
+            .json(&serde_json::json!({"uri": "javascript:alert(1)"}))
+            .send()
+            .await;
+        assert!(bad.is_ok());
+        if let Ok(r) = bad {
+            assert_eq!(r.status(), 400);
+        }
+        let good = client
+            .post(format!("{base}/api/v1/create/validate-uri"))
+            .json(&serde_json::json!({"uri": "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"}))
+            .send()
+            .await;
+        assert!(good.is_ok());
+        if let Ok(r) = good {
+            assert_eq!(r.status(), 200);
+        }
+
+        let launch = client
+            .post(format!("{base}/api/v1/create/demo-launch"))
+            .json(&serde_json::json!({
+                "name": "Wizard Demo",
+                "description": "Client-hosted art",
+                "supply": 4,
+                "royalty_bps": 500,
+                "mint_mode": 0,
+                "price_bbc": "1",
+                "base_uri": "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/",
+                "creator": "b100000000000000000000000000000000000000000000000000000000000001"
+            }))
+            .send()
+            .await;
+        assert!(launch.is_ok());
+        if let Ok(r) = launch {
+            assert_eq!(r.status(), 200);
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let coll = body
+                .get("collection_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(!coll.is_empty());
+            let mint = client
+                .get(format!("{base}/api/v1/mints/{coll}"))
+                .send()
+                .await;
+            assert!(mint.is_ok());
+            if let Ok(m) = mint {
+                assert_eq!(m.status(), 200);
+            }
+            let page = client
+                .get(format!("{base}/api/v1/collections/{coll}"))
+                .send()
+                .await;
+            assert!(page.is_ok());
+            if let Ok(p) = page {
+                assert_eq!(p.status(), 200);
+            }
+        }
+
+        let sim = client
+            .post(format!("{base}/api/v1/chain/simulate"))
+            .json(&serde_json::json!({"kind": "deploy"}))
+            .send()
+            .await;
+        assert!(sim.is_ok());
+        if let Ok(r) = sim {
+            assert_eq!(r.status(), 200);
+        }
+
+        let wasm = client
+            .get(format!("{base}/contracts/bbc_nft_launch.wasm"))
+            .send()
+            .await;
+        assert!(wasm.is_ok());
+        if let Ok(r) = wasm {
+            assert_eq!(r.status(), 200);
         }
 
         server.abort();

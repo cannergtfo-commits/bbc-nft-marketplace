@@ -172,6 +172,11 @@ pub fn parse_logs_page(v: &Value) -> Result<LogsPage, String> {
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
+            contract: it
+                .get("contract")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             topic,
             data,
         });
@@ -216,7 +221,12 @@ pub async fn fetch_all_logs<S: ChainSource + Send>(
     loop {
         let params = get_logs_params(contract, from, to, cursor.as_deref());
         let res = src.call("bbc_getLogs", params).await?;
-        let page = parse_logs_page(&res)?;
+        let mut page = parse_logs_page(&res)?;
+        for log in &mut page.items {
+            if log.contract.is_empty() {
+                log.contract = contract.to_string();
+            }
+        }
         items.extend(page.items);
         for h in page.unavailable_blocks {
             if !unavailable.contains(&h) {
@@ -446,6 +456,22 @@ pub async fn sync_once_with<S: ChainSource + Send>(
         let (offers_logs, offers_unavail) = fetch_all_logs(src, offers_contract, from, to).await?;
         logs.extend(offers_logs);
         for h in offers_unavail {
+            if !unavailable.contains(&h) {
+                unavailable.push(h);
+            }
+        }
+    }
+    let launch_contracts = {
+        let g = db.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        g.list_launch_contracts().map_err(db_err)?
+    };
+    for launch in &launch_contracts {
+        if launch.is_empty() || launch == mint_contract {
+            continue;
+        }
+        let (launch_logs, launch_unavail) = fetch_all_logs(src, launch, from, to).await?;
+        logs.extend(launch_logs);
+        for h in launch_unavail {
             if !unavailable.contains(&h) {
                 unavailable.push(h);
             }

@@ -227,7 +227,7 @@ function bbcToBase(bbcStr) {
 
 function itemArtSrc(item) {
   const url = item && item.image_url ? String(item.image_url) : "";
-  if (url.startsWith("/api/v1/ipfs/") || url.startsWith("data:")) return url;
+  if (url.startsWith("/api/v1/ipfs/") || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("https://")) return url;
   return makeArtDataUri(item && (item.art_seed || item.coll_id), (item && (item.item_name || item.name)) || "BBC");
 }
 
@@ -1682,7 +1682,7 @@ async function renderCollection(collId) {
     '<div class="offer-toolbar" style="margin-top:12px">' +
     (imperial && mint.sale_active
       ? '<a class="btn-primary" href="#mint">Mint for 1 BBC</a>'
-      : "") +
+      : '<a class="btn-primary hidden" id="btn-coll-mint" href="#mint/' + esc(c.id) + '">Mint</a>') +
     '<button class="btn-primary" id="btn-make-coll-offer">Make Collection Offer</button>' +
     '<button class="' + claimBtnClass + '" id="btn-claim-coll">' + esc(claimLabel) + "</button>" +
     "</div>" +
@@ -1724,6 +1724,12 @@ async function renderCollection(collId) {
   };
   const claimBtn = document.getElementById("btn-claim-coll");
   if (claimBtn) claimBtn.onclick = () => openCollectionProfileEditor(c);
+  if (!imperial) {
+    apiGet("/api/v1/mints/" + encodeURIComponent(c.id)).then((st) => {
+      const btn = document.getElementById("btn-coll-mint");
+      if (btn && st && st.sale_active && Number(st.mint_mode) === 0) btn.classList.remove("hidden");
+    }).catch(() => {});
+  }
   if (imperial) {
     apiGet("/api/v1/mint/status").then((status) => {
       state.mintStatus = status;
@@ -2762,6 +2768,10 @@ async function renderMint() {
 }
 
 async function renderCreate() {
+  if (typeof renderCreateWizard === "function") {
+    renderCreateWizard();
+    return;
+  }
   setActiveNav("create");
   const app = document.getElementById("app");
   app.innerHTML =
@@ -3406,6 +3416,8 @@ async function route() {
       await renderAgents();
     } else if (hash === "#mint") {
       await renderMint();
+    } else if (hash.startsWith("#mint/")) {
+      await renderLaunchMint(decodeURIComponent(hash.slice("#mint/".length)));
     } else {
       await renderExplore();
     }
@@ -3476,5 +3488,58 @@ async function boot() {
   window.addEventListener("hashchange", route);
   await route();
 }
+
+async function renderLaunchMint(collId) {
+  setActiveNav("mint");
+  const app = document.getElementById("app");
+  app.innerHTML = '<div class="loading-box">Loading mint...</div>';
+  try {
+    const status = await apiGet("/api/v1/mints/" + encodeURIComponent(collId));
+    const minted = Number(status.minted || 0);
+    const max = Number(status.max_supply || 0);
+    app.innerHTML =
+      '<section class="hero mint-hero">' +
+      "<div>" +
+      '<p class="mint-kicker">' + esc(status.collection_name || "Collection mint") + "</p>" +
+      "<h1>Mint " + esc(status.collection_name || "NFT") + "</h1>" +
+      "<p>Public mint for this collection. Media is hosted by the creator, not by Blazar Bazaar.</p>" +
+      '<div class="hero-actions">' +
+      '<button class="btn-primary" id="btn-launch-mint">Mint for ' + esc(status.price_bbc || "0") + " BBC</button>" +
+      (status.collection_id
+        ? '<a class="btn-secondary" href="#collection/' + esc(status.collection_id) + '">View collection</a>'
+        : "") +
+      "</div></div></section>" +
+      '<div class="stats-grid">' +
+      '<div class="stat-box"><div class="label">Minted</div><div class="val">' + esc(minted) + " / " + esc(max) + "</div></div>" +
+      '<div class="stat-box"><div class="label">Price</div><div class="val">' + esc(status.price_bbc || "0") + " BBC</div></div>" +
+      '<div class="stat-box"><div class="label">Sale</div><div class="val">' + (status.sale_active ? "Live" : "Paused") + "</div></div>" +
+      "</div>" +
+      '<div class="panel"><div class="kv-row"><span>Mint contract</span><span class="mono">' + esc(status.mint_contract || "") + "</span></div>" +
+      '<div class="kv-row"><span>Base URI</span><span class="mono">' + esc(status.base_uri || "") + "</span></div>" +
+      '<div class="kv-row"><span>Launch code hash</span><span class="mono">b773b0bb1c26b25b08b1f2d71e0bb0e72b586a2c3563648b5743025240260047</span></div></div>';
+    const btn = document.getElementById("btn-launch-mint");
+    if (btn) {
+      btn.onclick = async () => {
+        try {
+          const enc = await apiPost("/api/v1/tx/encode/launch-mint", { contract: status.mint_contract });
+          enc.value_base = status.price_base || "0";
+          showTxPayloadModal("Mint " + (status.collection_name || "NFT"), enc);
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+    }
+  } catch (err) {
+    app.innerHTML = '<div class="panel"><h3>Mint unavailable</h3><p>' + esc(err.message) + "</p></div>";
+  }
+}
+
+window.state = state;
+window.apiGet = apiGet;
+window.apiPost = apiPost;
+window.showTxPayloadModal = showTxPayloadModal;
+window.extensionProvider = extensionProvider;
+window.setActiveNav = setActiveNav;
+window.refreshMarketplaceView = refreshMarketplaceView;
 
 boot();

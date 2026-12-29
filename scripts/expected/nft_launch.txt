@@ -1,0 +1,4 @@
+sha256    81e0008cd7d41e5d07bf1df3dc205badf82415d2a25ade2f728d60661bf1fd8e
+code_hash b773b0bb1c26b25b08b1f2d71e0bb0e72b586a2c3563648b5743025240260047
+bytes     21380
+memory    initial 2 pages, max 64 pages

@@ -485,6 +485,107 @@ pub fn token_metadata_uri(base_uri: &str, token_id: u64) -> String {
     format!("{base_uri}{token_id}.json")
 }
 
+/// Launch-contract events. Topic names are distinct from Imperial Tesserae mint events
+/// so a shared raw-log replay cannot mix the two collections.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LaunchEvent {
+    Configured {
+        treasury: String,
+        coll_id: String,
+        mint_price_base: String,
+        max_supply: u64,
+        royalty_bps: u16,
+        start_height: u64,
+        mint_mode: u8,
+    },
+    CollectionCreated {
+        coll_id: String,
+        name: String,
+        base_uri: String,
+    },
+    Minted {
+        coll_id: String,
+        token_id: u64,
+        minter: String,
+        price_base: String,
+        remaining: u64,
+        metadata_uri: String,
+    },
+    SalePaused,
+    SaleUnpaused,
+    Withdrawn {
+        addr: String,
+        amount_base: String,
+    },
+}
+
+/// Decode a raw contract log emitted by `bbc-nft-launch`.
+pub fn decode_launch_event(topic: &[u8; 32], data: &[u8]) -> Option<LaunchEvent> {
+    match topic_name(topic) {
+        "LaunchConfigured" if data.len() == 99 => Some(LaunchEvent::Configured {
+            treasury: read_hex32_at(data, 0)?,
+            coll_id: read_hex32_at(data, 32)?,
+            mint_price_base: read_u128_at(data, 64)?.to_string(),
+            max_supply: read_u64_at(data, 80)?,
+            royalty_bps: read_u16_at(data, 88)?,
+            start_height: read_u64_at(data, 90)?,
+            mint_mode: read_u8_at(data, 98)?,
+        }),
+        "LaunchCollectionCreated" if data.len() >= 35 => {
+            let coll_id = read_hex32_at(data, 0)?;
+            let name_len = usize::from(read_u8_at(data, 32)?);
+            let name_end = 33usize.checked_add(name_len)?;
+            let name = core::str::from_utf8(data.get(33..name_end)?)
+                .ok()?
+                .to_string();
+            let uri_len = usize::from(read_u16_at(data, name_end)?);
+            let uri_start = name_end.checked_add(2)?;
+            let uri_end = uri_start.checked_add(uri_len)?;
+            if uri_end != data.len() {
+                return None;
+            }
+            let base_uri = core::str::from_utf8(data.get(uri_start..uri_end)?)
+                .ok()?
+                .to_string();
+            Some(LaunchEvent::CollectionCreated {
+                coll_id,
+                name,
+                base_uri,
+            })
+        }
+        "LaunchMinted" if data.len() >= 98 => {
+            let coll_id = read_hex32_at(data, 0)?;
+            let token_id = read_u64_at(data, 32)?;
+            let minter = read_hex32_at(data, 40)?;
+            let price_base = read_u128_at(data, 72)?.to_string();
+            let remaining = read_u64_at(data, 88)?;
+            let uri_len = usize::from(read_u16_at(data, 96)?);
+            let uri_end = 98usize.checked_add(uri_len)?;
+            if uri_end != data.len() {
+                return None;
+            }
+            let metadata_uri = core::str::from_utf8(data.get(98..uri_end)?)
+                .ok()?
+                .to_string();
+            Some(LaunchEvent::Minted {
+                coll_id,
+                token_id,
+                minter,
+                price_base,
+                remaining,
+                metadata_uri,
+            })
+        }
+        "LaunchSalePaused" => Some(LaunchEvent::SalePaused),
+        "LaunchSaleUnpaused" => Some(LaunchEvent::SaleUnpaused),
+        "LaunchWithdrawn" if data.len() == 48 => Some(LaunchEvent::Withdrawn {
+            addr: read_hex32_at(data, 0)?,
+            amount_base: read_u128_at(data, 32)?.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MintEvent {
     MintConfigured {
