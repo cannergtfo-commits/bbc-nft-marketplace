@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Reproducible build of the BBC NFT contracts (bbc-nft-market, bbc-nft-mint, and
-# bbc-nft-collection-offers).
+# Reproducible build of the BBC NFT contracts (bbc-nft-market, bbc-nft-mint,
+# bbc-nft-launch, and bbc-nft-collection-offers).
 #
 #   scripts/build-contracts.sh            build all WASMs and print hashes
 #   scripts/build-contracts.sh --check    two clean builds in fresh target dirs; both must be
@@ -47,6 +47,8 @@ if [ "$CHECK" = 0 ]; then
   python3 scripts/check_wasm.py "$W_MARKET"
   W_MINT=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "${CARGO_TARGET_DIR:-target}")
   python3 scripts/check_wasm.py "$W_MINT"
+  W_LAUNCH=$(build_pkg bbc-nft-launch bbc_nft_launch.wasm "${CARGO_TARGET_DIR:-target}")
+  python3 scripts/check_wasm.py "$W_LAUNCH"
   W_OFFERS=$(build_pkg bbc-nft-collection-offers bbc_nft_collection_offers.wasm "${CARGO_TARGET_DIR:-target}")
   python3 scripts/check_wasm.py "$W_OFFERS"
   exit 0
@@ -65,6 +67,11 @@ N1=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "$T1")
 N2=$(build_pkg bbc-nft-mint bbc_nft_mint.wasm "$T2")
 cmp "$N1" "$N2" || { echo "FAIL: two clean mint builds differ" >&2; exit 1; }
 verify_one "$N1" scripts/expected/nft_mint.txt
+
+L1=$(build_pkg bbc-nft-launch bbc_nft_launch.wasm "$T1")
+L2=$(build_pkg bbc-nft-launch bbc_nft_launch.wasm "$T2")
+cmp "$L1" "$L2" || { echo "FAIL: two clean launch builds differ" >&2; exit 1; }
+verify_one "$L1" scripts/expected/nft_launch.txt
 
 O1=$(build_pkg bbc-nft-collection-offers bbc_nft_collection_offers.wasm "$T1")
 O2=$(build_pkg bbc-nft-collection-offers bbc_nft_collection_offers.wasm "$T2")

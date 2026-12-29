@@ -7,6 +7,7 @@ Classic OpenSea-style NFT marketplace for **Blazar Bot Chain (BBC)** combining n
 ## Architecture
 
 1. **`contracts/nft-mint` (Rust/WASM)** — 1 BBC / 1 NFT randomized mint of native Module-2 Imperial Tesserae (333 supply). `init` creates the collection; `mint` draws a unique id with sparse Fisher-Yates and `MINT_TO`s it to the caller.
+1b. **`contracts/nft-launch` (Rust/WASM)** — reusable creator launch contract. One deploy creates one collection with configurable supply (1–10,000), royalty (max 25%), public mint price or creator-only mint/airdrop, and optional start height. The Bazaar **Create** wizard (`#create`) packs metadata and CAR files in the browser; the server never stores, uploads, or proxies creator media. Public launches get a shareable mint page at `#mint/<collection_id>`.
 2. **`contracts/nft-market` (Rust/WASM, `wasm32v1-none`, `no_std`, zero deps)**
    - Fixed-price listings (`create_listing`, `activate_listing`, `cancel_listing`, `buy_listing`).
    - Timed English auctions (`create_auction`, `activate_auction`, `place_bid`, `cancel_auction`, `settle_auction`) with anti-sniping (+10 blocks in final 10 blocks, capped at +120 blocks).
@@ -52,6 +53,8 @@ cargo run --offline -p bbc-nft-indexer -- --demo --bind 127.0.0.1:8787
 ```
 
 Open `http://127.0.0.1:8787/mint` for the Imperial Tesserae mint page. Demo mode seeds sample mosaics, mint progress (`5 / 333`), and `POST /api/v1/tx/encode/mint`. Use **Preview Reveal Celebration** on the demo mint page to try the interactive gold-leaf reveal without signing.
+
+Open `http://127.0.0.1:8787/#create` for the no-code Create wizard. In demo mode, **Use sample demo art** builds local metadata/CAR files, then **Launch on demo harness** inserts the collection and a shareable `#mint/<id>` page. Live launches deploy `bbc-nft-launch` from the creator wallet after `bbc_simulate`; the pinned code hash is `b773b0bb1c26b25b08b1f2d71e0bb0e72b586a2c3563648b5743025240260047`. Blazar Wallet Chrome Extension 0.1.2+ can deploy (`kind: "deploy"`). Older extensions, Desktop bridge, and view-only mode fall back to the unsigned deploy payload. Native Module-2 `CREATE_COLLECTION` / `MINT_TO` remain unsigned-only.
 
 
 ## Running the live indexer

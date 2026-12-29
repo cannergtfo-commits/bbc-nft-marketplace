@@ -580,5 +580,17 @@ button.ext-unavailable { color: var(--text-muted); border-style: dashed; }
 }
 .profile-pills button.active { border-color: var(--accent); background: var(--accent-soft); }
 .profile-lookup { max-width: 560px; }
+.cw-steps { display: flex; gap: 10px; flex-wrap: wrap; padding: 0; margin: 0 0 18px; list-style: none; }
+.cw-steps li { padding: 8px 12px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-muted); font-weight: 600; font-size: 0.86rem; }
+.cw-steps li.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+.cw-steps li.done { color: var(--success); border-color: var(--success); }
+.cw-modes { display: grid; gap: 8px; margin: 12px 0 16px; }
+.cw-issues { color: var(--warn); }
+.form-grid { display: grid; gap: 12px; }
+.field label { display: block; font-weight: 600; margin-bottom: 6px; }
+.field input, .field textarea, .field select {
+  width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--bg-soft); color: var(--text);
+}
 .profile-offer-note { font-size: 0.78rem; color: var(--text-muted); }
 .badge-overlay.offer { left: auto; right: 10px; background: var(--success); }

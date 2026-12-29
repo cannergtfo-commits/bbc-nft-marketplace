@@ -110,6 +110,37 @@ pub struct MintRecentDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct DemoLaunchWrite {
+    pub name: String,
+    pub description: String,
+    pub creator: String,
+    pub base_uri: String,
+    pub supply: u64,
+    pub royalty_bps: u16,
+    pub mint_mode: u8,
+    pub price_base: String,
+    pub start_height: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LaunchStatusDto {
+    pub mint_contract: String,
+    pub collection_id: String,
+    pub treasury: String,
+    pub collection_name: String,
+    pub base_uri: String,
+    pub price_base: String,
+    pub price_bbc: String,
+    pub minted: u64,
+    pub max_supply: u64,
+    pub remaining: u64,
+    pub royalty_bps: u16,
+    pub start_height: u64,
+    pub mint_mode: u8,
+    pub sale_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct MintStatusDto {
     pub collection_id: String,
     pub collection_name: String,
@@ -436,6 +467,7 @@ pub struct RawLog {
     pub txid: String,
     pub tx_index: u32,
     pub log_index: u32,
+    pub contract: String,
     pub topic: [u8; 32],
     pub data: Vec<u8>,
 }
@@ -445,6 +477,7 @@ enum ReplayStep {
         txid: String,
         topic: String,
         data: String,
+        contract: String,
     },
     Native {
         txid: String,
@@ -666,7 +699,8 @@ impl Db {
                 tx_index INTEGER NOT NULL DEFAULT 0,
                 log_index INTEGER NOT NULL DEFAULT 0,
                 topic TEXT NOT NULL,
-                data TEXT NOT NULL
+                data TEXT NOT NULL,
+                contract TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS raw_native_ops (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -719,6 +753,23 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_profile_challenges_coll
                 ON collection_profile_challenges(coll_id, expires_at);
+            CREATE TABLE IF NOT EXISTS launch_mints (
+                contract TEXT PRIMARY KEY,
+                coll_id TEXT NOT NULL DEFAULT '',
+                treasury TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                base_uri TEXT NOT NULL DEFAULT '',
+                price_base TEXT NOT NULL DEFAULT '0',
+                max_supply INTEGER NOT NULL DEFAULT 0,
+                minted INTEGER NOT NULL DEFAULT 0,
+                remaining INTEGER NOT NULL DEFAULT 0,
+                royalty_bps INTEGER NOT NULL DEFAULT 0,
+                start_height INTEGER NOT NULL DEFAULT 0,
+                mint_mode INTEGER NOT NULL DEFAULT 0,
+                sale_active INTEGER NOT NULL DEFAULT 1,
+                registered_height INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_launch_mints_coll ON launch_mints(coll_id);
             ",
         )?;
         // Pre-release databases created before the placeholder columns existed: add them.
@@ -737,6 +788,18 @@ impl Db {
                 conn.execute_batch(&format!(
                     "ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT ''"
                 ))?;
+            }
+        }
+        {
+            let names: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(raw_events)")?;
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !names.iter().any(|n| n == "contract") {
+                conn.execute_batch(
+                    "ALTER TABLE raw_events ADD COLUMN contract TEXT NOT NULL DEFAULT ''",
+                )?;
             }
         }
         {
@@ -888,14 +951,18 @@ impl Db {
         // N-1: placeholder collections/items are derived from market events, so drop them and
         // let the replay recreate exactly the ones the surviving events reference.
         tx.execute(
-            "DELETE FROM items WHERE placeholder = 1 OR origin = 'mint'",
+            "DELETE FROM items WHERE placeholder = 1 OR origin = 'mint' OR origin = 'launch'",
             [],
         )?;
         tx.execute(
-            "DELETE FROM collections WHERE placeholder = 1 OR origin = 'mint'",
+            "DELETE FROM collections WHERE placeholder = 1 OR origin = 'mint' OR origin = 'launch'",
             [],
         )?;
         tx.execute("DELETE FROM mint_state", [])?;
+        tx.execute(
+            "UPDATE launch_mints SET minted = 0, remaining = max_supply, sale_active = 1",
+            [],
+        )?;
         tx.execute(
             "UPDATE items SET owner = base_owner WHERE base_owner <> ''",
             [],
@@ -903,7 +970,7 @@ impl Db {
         let mut steps: Vec<(i64, i64, i64, i64, ReplayStep)> = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT height, tx_index, log_index, seq, txid, topic, data FROM raw_events",
+                "SELECT height, tx_index, log_index, seq, txid, topic, data, COALESCE(contract, '') FROM raw_events",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -914,16 +981,22 @@ impl Db {
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })?;
             for row in rows {
-                let (height, tx_index, log_index, seq, txid, topic, data) = row?;
+                let (height, tx_index, log_index, seq, txid, topic, data, contract) = row?;
                 steps.push((
                     height,
                     tx_index,
                     log_index,
                     seq,
-                    ReplayStep::Log { txid, topic, data },
+                    ReplayStep::Log {
+                        txid,
+                        topic,
+                        data,
+                        contract,
+                    },
                 ));
             }
         }
@@ -968,7 +1041,12 @@ impl Db {
         for (height, _, _, _, step) in steps {
             let h = u64::try_from(height).unwrap_or(0);
             match step {
-                ReplayStep::Log { txid, topic, data } => {
+                ReplayStep::Log {
+                    txid,
+                    topic,
+                    data,
+                    contract,
+                } => {
                     let topic = crate::codec::parse_hex32(&topic).ok();
                     let data = hex::decode(&data).ok();
                     if let (Some(topic), Some(data)) = (topic, data) {
@@ -976,6 +1054,8 @@ impl Db {
                             Self::apply_market_event_on(tx, &ev, h, &txid)?;
                         } else if let Some(ev) = crate::codec::decode_mint_event(&topic, &data) {
                             Self::apply_mint_event_on(tx, &ev, h, &txid)?;
+                        } else if let Some(ev) = crate::codec::decode_launch_event(&topic, &data) {
+                            Self::apply_launch_event_on(tx, &ev, h, &txid, &contract)?;
                         } else if let Some(ev) =
                             crate::codec::decode_collection_offer_event(&topic, &data)
                         {
@@ -1035,8 +1115,8 @@ impl Db {
         }
         for l in logs {
             tx.execute(
-                "INSERT INTO raw_events(height, block_id, txid, tx_index, log_index, topic, data)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO raw_events(height, block_id, txid, tx_index, log_index, topic, data, contract)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     sql_height(l.height),
                     l.block_id,
@@ -1044,7 +1124,8 @@ impl Db {
                     i64::from(l.tx_index),
                     i64::from(l.log_index),
                     hex::encode(l.topic),
-                    hex::encode(&l.data)
+                    hex::encode(&l.data),
+                    l.contract
                 ],
             )?;
         }
@@ -1080,6 +1161,8 @@ impl Db {
                         Self::apply_market_event_on(&tx, &ev, l.height, &l.txid)?;
                     } else if let Some(ev) = crate::codec::decode_mint_event(&l.topic, &l.data) {
                         Self::apply_mint_event_on(&tx, &ev, l.height, &l.txid)?;
+                    } else if let Some(ev) = crate::codec::decode_launch_event(&l.topic, &l.data) {
+                        Self::apply_launch_event_on(&tx, &ev, l.height, &l.txid, &l.contract)?;
                     } else if let Some(ev) =
                         crate::codec::decode_collection_offer_event(&l.topic, &l.data)
                     {
@@ -2014,6 +2097,280 @@ impl Db {
             MintEvent::Withdrawn { .. } => {}
         }
         Ok(())
+    }
+
+    fn apply_launch_event_on(
+        conn: &Connection,
+        ev: &crate::codec::LaunchEvent,
+        block_height: u64,
+        txid: &str,
+        contract: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let h = i64::try_from(block_height).unwrap_or(i64::MAX);
+        match ev {
+            crate::codec::LaunchEvent::Configured {
+                treasury,
+                coll_id,
+                mint_price_base,
+                max_supply,
+                royalty_bps,
+                start_height,
+                mint_mode,
+            } => {
+                conn.execute(
+                    "INSERT INTO launch_mints(contract, coll_id, treasury, price_base, max_supply, remaining, royalty_bps, start_height, mint_mode, sale_active, registered_height)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, 1, ?9)
+                     ON CONFLICT(contract) DO UPDATE SET coll_id = excluded.coll_id, treasury = excluded.treasury, price_base = excluded.price_base, max_supply = excluded.max_supply, remaining = excluded.remaining, royalty_bps = excluded.royalty_bps, start_height = excluded.start_height, mint_mode = excluded.mint_mode, sale_active = 1",
+                    params![
+                        if contract.is_empty() { coll_id.as_str() } else { contract },
+                        coll_id,
+                        treasury,
+                        mint_price_base,
+                        i64::try_from(*max_supply).unwrap_or(i64::MAX),
+                        i64::from(*royalty_bps),
+                        i64::try_from(*start_height).unwrap_or(i64::MAX),
+                        i64::from(*mint_mode),
+                        h
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO collections(id, creator, name, description, flags, royalty_bps, metadata_hash, created_height, placeholder, origin)
+                     VALUES(?1, ?2, ?3, '', 0, ?4, '', ?5, 0, 'launch')
+                     ON CONFLICT(id) DO UPDATE SET creator = excluded.creator, royalty_bps = excluded.royalty_bps, origin = 'launch', placeholder = 0",
+                    params![
+                        coll_id,
+                        treasury,
+                        format!("Collection {}", &coll_id[..8.min(coll_id.len())]),
+                        i64::from(*royalty_bps),
+                        h
+                    ],
+                )?;
+            }
+            crate::codec::LaunchEvent::CollectionCreated {
+                coll_id,
+                name,
+                base_uri,
+            } => {
+                conn.execute(
+                    "UPDATE launch_mints SET name = ?1, base_uri = ?2, coll_id = ?3 WHERE coll_id = ?3 OR contract = ?4 OR contract = ?3",
+                    params![name, base_uri, coll_id, contract],
+                )?;
+                conn.execute(
+                    "INSERT INTO collections(id, creator, name, description, metadata_hash, created_height, placeholder, origin, base_uri)
+                     VALUES(?1, '', ?2, '', '', ?3, 0, 'launch', ?4)
+                     ON CONFLICT(id) DO UPDATE SET name = excluded.name, base_uri = excluded.base_uri, origin = 'launch', placeholder = 0",
+                    params![coll_id, name, h, base_uri],
+                )?;
+            }
+            crate::codec::LaunchEvent::Minted {
+                coll_id,
+                token_id,
+                minter,
+                price_base,
+                remaining,
+                metadata_uri,
+            } => {
+                Self::ensure_collection_on(conn, coll_id, h)?;
+                conn.execute(
+                    "UPDATE launch_mints SET remaining = ?1, minted = CASE WHEN max_supply >= ?1 THEN max_supply - ?1 ELSE minted END WHERE coll_id = ?2 OR contract = ?3",
+                    params![
+                        i64::try_from(*remaining).unwrap_or(0),
+                        coll_id,
+                        contract
+                    ],
+                )?;
+                let name = format!("#{token_id}");
+                conn.execute(
+                    "INSERT INTO items(coll_id, item_id, name, owner, creator, supply, metadata_hash, frozen, traits_json, art_seed, minted_height, base_owner, placeholder, origin, metadata_uri, image_uri)
+                     VALUES(?1, ?2, ?3, ?4, '', '1', '', 1, '[]', ?5, ?6, ?4, 0, 'launch', ?7, '')
+                     ON CONFLICT(coll_id, item_id) DO UPDATE SET owner = excluded.owner, metadata_uri = excluded.metadata_uri, origin = 'launch', placeholder = 0, base_owner = excluded.base_owner",
+                    params![
+                        coll_id,
+                        item_key(*token_id),
+                        name,
+                        minter,
+                        format!("launch-{token_id}"),
+                        h,
+                        metadata_uri
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity(event_type, coll_id, item_id, from_addr, to_addr, amount_base, block_height, txid)
+                     VALUES('Mint', ?1, ?2, '', ?3, ?4, ?5, ?6)",
+                    params![coll_id, item_key(*token_id), minter, price_base, h, txid],
+                )?;
+            }
+            crate::codec::LaunchEvent::SalePaused => {
+                conn.execute(
+                    "UPDATE launch_mints SET sale_active = 0 WHERE contract = ?1 OR coll_id = ?1",
+                    params![contract],
+                )?;
+            }
+            crate::codec::LaunchEvent::SaleUnpaused => {
+                conn.execute(
+                    "UPDATE launch_mints SET sale_active = 1 WHERE contract = ?1 OR coll_id = ?1",
+                    params![contract],
+                )?;
+            }
+            crate::codec::LaunchEvent::Withdrawn { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn register_launch_contract(
+        &self,
+        contract: &str,
+        registered_height: u64,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO launch_mints(contract, registered_height) VALUES(?1, ?2)
+             ON CONFLICT(contract) DO UPDATE SET registered_height = excluded.registered_height",
+            params![contract, i64::try_from(registered_height).unwrap_or(0)],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_launch_contracts(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT contract FROM launch_mints WHERE contract <> ''")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    pub fn launch_status_for_collection(
+        &self,
+        coll_id: &str,
+    ) -> Result<Option<crate::db::LaunchStatusDto>, rusqlite::Error> {
+        self.conn
+            .query_row(
+                "SELECT contract, coll_id, treasury, name, base_uri, price_base, max_supply, minted, remaining, royalty_bps, start_height, mint_mode, sale_active
+                 FROM launch_mints WHERE coll_id = ?1 OR contract = ?1 LIMIT 1",
+                params![coll_id],
+                |r| {
+                    let price_base: String = r.get(5)?;
+                    Ok(LaunchStatusDto {
+                        mint_contract: r.get(0)?,
+                        collection_id: r.get(1)?,
+                        treasury: r.get(2)?,
+                        collection_name: r.get(3)?,
+                        base_uri: r.get(4)?,
+                        price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+                        price_base,
+                        max_supply: r.get::<_, i64>(6)? as u64,
+                        minted: r.get::<_, i64>(7)? as u64,
+                        remaining: r.get::<_, i64>(8)? as u64,
+                        royalty_bps: r.get::<_, i64>(9)? as u16,
+                        start_height: r.get::<_, i64>(10)? as u64,
+                        mint_mode: r.get::<_, i64>(11)? as u8,
+                        sale_active: r.get::<_, i64>(12)? != 0,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn demo_launch_collection(
+        &self,
+        req: &DemoLaunchWrite,
+    ) -> Result<(String, String), rusqlite::Error> {
+        let name = req.name.as_str();
+        let description = req.description.as_str();
+        let creator = req.creator.as_str();
+        let base_uri = req.base_uri.as_str();
+        let supply = req.supply;
+        let royalty_bps = req.royalty_bps;
+        let mint_mode = req.mint_mode;
+        let price_base = req.price_base.as_str();
+        let start_height = req.start_height;
+        let digest = crate::codec::sha3_256_hex(format!("{name}|{base_uri}|{supply}").as_bytes());
+        let coll_id = digest.clone();
+        let contract = format!("rbbc1qlaunch{}", &digest[..24]);
+        let creator = if creator.is_empty() {
+            "b100000000000000000000000000000000000000000000000000000000000001".to_string()
+        } else {
+            creator.to_string()
+        };
+        let height = self.indexed_height().max(1);
+        self.conn.execute(
+            "INSERT INTO collections(id, creator, name, description, flags, royalty_bps, metadata_hash, created_height, placeholder, origin, base_uri)
+             VALUES(?1, ?2, ?3, ?4, 0, ?5, '', ?6, 0, 'demo-launch', ?7)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, base_uri = excluded.base_uri, origin = 'demo-launch'",
+            params![
+                coll_id,
+                creator,
+                name,
+                description,
+                i64::from(royalty_bps),
+                sql_height(height),
+                base_uri
+            ],
+        )?;
+        let minted = if mint_mode == 1 { supply.min(8) } else { 0 };
+        self.conn.execute(
+            "INSERT INTO launch_mints(contract, coll_id, treasury, name, base_uri, price_base, max_supply, minted, remaining, royalty_bps, start_height, mint_mode, sale_active, registered_height)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13)
+             ON CONFLICT(contract) DO UPDATE SET coll_id = excluded.coll_id, name = excluded.name, base_uri = excluded.base_uri, sale_active = 1",
+            params![
+                contract,
+                coll_id,
+                creator,
+                name,
+                base_uri,
+                price_base,
+                i64::try_from(supply).unwrap_or(0),
+                i64::try_from(minted).unwrap_or(0),
+                i64::try_from(supply.saturating_sub(minted)).unwrap_or(0),
+                i64::from(royalty_bps),
+                i64::try_from(start_height).unwrap_or(0),
+                i64::from(mint_mode),
+                sql_height(height)
+            ],
+        )?;
+        for id in 1..=minted {
+            self.conn.execute(
+                "INSERT INTO items(coll_id, item_id, name, owner, creator, supply, metadata_hash, frozen, traits_json, art_seed, minted_height, base_owner, placeholder, origin, metadata_uri, image_uri)
+                 VALUES(?1, ?2, ?3, ?4, ?4, '1', '', 1, '[]', ?5, ?6, ?4, 0, 'demo-launch', ?7, '')
+                 ON CONFLICT(coll_id, item_id) DO NOTHING",
+                params![
+                    coll_id,
+                    item_key(id),
+                    format!("{name} #{id}"),
+                    creator,
+                    format!("launch-{id}"),
+                    sql_height(height),
+                    format!("{base_uri}{id}.json")
+                ],
+            )?;
+        }
+        Ok((coll_id, contract))
+    }
+
+    pub fn list_active_launches(&self) -> Result<Vec<LaunchStatusDto>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT contract, coll_id, treasury, name, base_uri, price_base, max_supply, minted, remaining, royalty_bps, start_height, mint_mode, sale_active
+             FROM launch_mints WHERE sale_active = 1 AND mint_mode = 0 AND coll_id <> ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let price_base: String = r.get(5)?;
+            Ok(LaunchStatusDto {
+                mint_contract: r.get(0)?,
+                collection_id: r.get(1)?,
+                treasury: r.get(2)?,
+                collection_name: r.get(3)?,
+                base_uri: r.get(4)?,
+                price_bbc: format_bbc(parse_base_or_zero(&price_base)),
+                price_base,
+                max_supply: r.get::<_, i64>(6)? as u64,
+                minted: r.get::<_, i64>(7)? as u64,
+                remaining: r.get::<_, i64>(8)? as u64,
+                royalty_bps: r.get::<_, i64>(9)? as u16,
+                start_height: r.get::<_, i64>(10)? as u64,
+                mint_mode: r.get::<_, i64>(11)? as u8,
+                sale_active: r.get::<_, i64>(12)? != 0,
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn get_stats(&self) -> Result<StatsDto, rusqlite::Error> {
@@ -3553,7 +3910,8 @@ impl Db {
     ) -> Result<Vec<(String, u64, String)>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT coll_id, item_id, metadata_uri FROM items
-             WHERE metadata_uri <> '' AND (traits_json = '[]' OR name LIKE 'Imperial Tesserae%')
+             WHERE metadata_uri <> '' AND origin <> 'launch' AND origin <> 'demo-launch'
+               AND (traits_json = '[]' OR name LIKE 'Imperial Tesserae%')
              LIMIT ?1",
         )?;
         let rows = stmt

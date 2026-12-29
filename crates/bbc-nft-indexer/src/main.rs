@@ -3,6 +3,7 @@
 mod addr;
 mod api;
 mod codec;
+mod create_pack;
 mod db;
 mod ipfs;
 mod native;
