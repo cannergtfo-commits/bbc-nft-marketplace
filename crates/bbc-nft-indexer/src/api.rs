@@ -194,6 +194,18 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::bridge_api::bridge_bbc_chain),
         )
         .route(
+            "/api/v1/bridge/vault-state",
+            get(crate::bridge_api::bridge_vault_state),
+        )
+        .route(
+            "/api/v1/bridge/vault-votes",
+            get(crate::bridge_api::bridge_vault_votes),
+        )
+        .route(
+            "/api/v1/bridge/release-check",
+            get(crate::bridge_api::bridge_release_check),
+        )
+        .route(
             "/api/v1/bridge/base-rpc",
             post(crate::bridge_api::bridge_base_rpc),
         )

@@ -155,28 +155,56 @@
     return ethAddressFromPublicKey(uncompressed);
   }
 
+  function signatureHex(item) {
+    if (typeof item === "string") return item;
+    if (!item || typeof item !== "object") return "";
+    return String(item.signature || item.sig || "");
+  }
+
+  function parseClaimSignatures(payload) {
+    const out = [];
+    const walk = (value) => {
+      if (!value) return;
+      if (Array.isArray(value)) {
+        value.forEach(walk);
+        return;
+      }
+      if (typeof value !== "object") return;
+      const sig = signatureHex(value);
+      if (sig) out.push({ signer: value.signer || "", signature: sig });
+      ["signatures", "items", "data", "claims", "claim"].forEach((key) => {
+        if (value[key]) walk(value[key]);
+      });
+    };
+    walk(payload);
+    return out;
+  }
+
   function verifyAndSortClaimSigs(digest, signatures, operators) {
-    if (!Array.isArray(signatures) || signatures.length !== 2) {
-      throw new Error("claim requires exactly 2 signatures");
-    }
     const ops = (operators || []).map((a) => String(a).toLowerCase());
     const recovered = [];
-    for (const item of signatures) {
-      const signature = typeof item === "string" ? item : item.signature;
-      const signer = recoverSigner(digest, signature).toLowerCase();
-      if (ops.length && !ops.includes(signer)) {
-        throw new Error("signature is not from a known operator");
+    for (const item of signatures || []) {
+      const signature = signatureHex(item);
+      if (!signature) continue;
+      let signer = "";
+      try {
+        signer = recoverSigner(digest, signature).toLowerCase();
+      } catch (e) {
+        continue;
       }
-      if (recovered.some((r) => r.signer === signer)) {
-        throw new Error("duplicate signer");
-      }
+      if (ops.length && !ops.includes(signer)) continue;
+      if (recovered.some((r) => r.signer === signer)) continue;
       recovered.push({ signer, signature: signature.startsWith("0x") ? signature : "0x" + signature });
     }
     recovered.sort((a, b) => (BigInt(a.signer) < BigInt(b.signer) ? -1 : 1));
-    if (!(BigInt(recovered[0].signer) < BigInt(recovered[1].signer))) {
+    if (recovered.length < 2) {
+      throw new Error("need at least 2 valid operator signatures");
+    }
+    const chosen = recovered.slice(0, 2);
+    if (!(BigInt(chosen[0].signer) < BigInt(chosen[1].signer))) {
       throw new Error("signers are not strictly ascending");
     }
-    return recovered;
+    return chosen;
   }
 
   function selector(sig) {
@@ -228,6 +256,7 @@
     claimId,
     recoverSigner,
     verifyAndSortClaimSigs,
+    parseClaimSignatures,
     encodeBurnToBBC,
     encodeClaim,
     encodeCall,

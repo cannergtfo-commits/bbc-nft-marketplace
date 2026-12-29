@@ -192,6 +192,23 @@
     sessionStorage.setItem("bbc_bridge_bbc", ui.bbcAccount);
   }
 
+  async function readVaultViews() {
+    try {
+      const views = await apiGet("/api/v1/bridge/vault-state");
+      if (views && views.ok) {
+        return {
+          vaultPaused: views.paused === true,
+          releaseRemaining: views.dailyRemaining != null ? BigInt(views.dailyRemaining) : null,
+          dayIndex: views.dayIndex,
+          source: views.source || "bbc_call",
+        };
+      }
+    } catch (e) {
+      // Fall back to the advisory status API if the vault view call fails.
+    }
+    return { vaultPaused: null, releaseRemaining: null, dayIndex: null, source: "fallback" };
+  }
+
   async function readOnChainState() {
     const C = window.BridgeCrypto;
     const pausedHex = await ethCall("0x" + C.bytesToHex(C.encodeCall("paused()", [])));
@@ -206,6 +223,7 @@
     const mintLimit = decodeUint(mintLimitHex);
     const minted = decodeUint(mintedHex);
     const remainingClaim = mintLimit > minted ? mintLimit - minted : 0n;
+    const vault = await readVaultViews();
     return {
       tokenPaused: paused,
       mintLimit,
@@ -213,6 +231,10 @@
       remainingClaim,
       maxClaim: decodeUint(maxClaimHex),
       maxBurn: decodeUint(maxBurnHex),
+      vaultPaused: vault.vaultPaused,
+      releaseRemaining: vault.releaseRemaining,
+      dayIndex: vault.dayIndex,
+      vaultSource: vault.source,
     };
   }
 
@@ -239,16 +261,17 @@
     if (amount <= 0n) return "Amount must be greater than zero.";
     if (amount > MAX_TX) return "Amount exceeds the 100 BBC per-transaction cap.";
     const pauses = statusPaused(status);
+    const vaultPaused = chain.vaultPaused != null ? chain.vaultPaused : pauses.vault;
     if (direction === "bbcToBase") {
-      if (chain.tokenPaused === true || pauses.vault === true) return "Bridge is paused. New claims and locks are blocked.";
-      if (chain.tokenPaused == null || pauses.vault == null) return "Pause state is unknown; refusing to proceed.";
+      if (chain.tokenPaused === true || vaultPaused === true) return "Bridge is paused. New claims and locks are blocked.";
+      if (chain.tokenPaused == null || vaultPaused == null) return "Pause state is unknown; refusing to proceed.";
       if (chain.remainingClaim != null && amount > chain.remainingClaim) {
         return "Amount exceeds the remaining daily claim allowance on the token.";
       }
     } else {
-      if (chain.tokenPaused === true || pauses.vault === true) return "Bridge is paused. Burns and releases are blocked.";
-      if (chain.tokenPaused == null || pauses.vault == null) return "Pause state is unknown; refusing to proceed.";
-      const left = remainingFromStatus(status, "baseToBbc");
+      if (chain.tokenPaused === true || vaultPaused === true) return "Bridge is paused. Burns and releases are blocked.";
+      if (chain.tokenPaused == null || vaultPaused == null) return "Pause state is unknown; refusing to proceed.";
+      const left = chain.releaseRemaining != null ? chain.releaseRemaining : remainingFromStatus(status, "baseToBbc");
       if (left != null && amount > left) {
         return "Amount exceeds the remaining daily release allowance on the vault. The burn can wait for the next day's release window.";
       }
@@ -265,8 +288,9 @@
 
   function limitsHtml(chain, status) {
     const bbcToBase = remainingFromStatus(status, "bbcToBase");
-    const baseToBbc = remainingFromStatus(status, "baseToBbc");
+    const baseToBbc = chain.releaseRemaining != null ? chain.releaseRemaining : remainingFromStatus(status, "baseToBbc");
     const pauses = statusPaused(status);
+    const vaultPaused = chain.vaultPaused != null ? chain.vaultPaused : pauses.vault;
     return (
       '<div class="stats-grid bridge-limits">' +
       '<div class="stat-box"><div class="label">Per-tx cap</div><div class="val">100 BBC</div></div>' +
@@ -283,8 +307,12 @@
       esc(chain.tokenPaused == null ? "unknown" : chain.tokenPaused ? "yes" : "no") +
       "</span></div>" +
       '<div class="kv-row"><span>Vault paused</span><span>' +
-      esc(pauses.vault == null ? "unknown" : pauses.vault ? "yes" : "no") +
-      "</span></div>"
+      esc(vaultPaused == null ? "unknown" : vaultPaused ? "yes" : "no") +
+      (chain.vaultSource === "fallback" ? " (status API fallback)" : "") +
+      "</span></div>" +
+      (chain.dayIndex != null
+        ? '<div class="kv-row"><span>Vault day index</span><span>' + esc(chain.dayIndex) + "</span></div>"
+        : "")
     );
   }
 
@@ -329,12 +357,38 @@
       .join("");
   }
 
+  function releaseLabel(state) {
+    switch (state) {
+      case "pending":
+        return "Release is queued. Operators have not submitted a payout yet.";
+      case "sent":
+        return "A release transaction was sent and is waiting for a BBC receipt.";
+      case "confirmed":
+        return "Release confirmed on BBC.";
+      case "failed_retryable":
+        return "The last release attempt failed and will be retried. Your burn is still waiting.";
+      case "final_already_released":
+        return "This burn was already released on BBC.";
+      case "manual_review":
+        return "This release needs operator review before BBC can be paid out. Do not burn again for the same funds.";
+      default:
+        return "Release state is unknown.";
+    }
+  }
+
   function burnsHtml() {
     if (!ui.burns.length) return "<p class=\"wallet-help\">No burns yet.</p>";
     return ui.burns
       .map((b) => {
         const votes = (b.releaseVotes && b.releaseVotes.count) || 0;
-        const rel = b.release && b.release.transaction && b.release.transaction.txHash;
+        const releaseState = b.releaseState || "";
+        const verified =
+          (releaseState === "confirmed" || releaseState === "final_already_released") &&
+          b.onchainReleased === true;
+        const rel =
+          (b.releaseTxids && b.releaseTxids[0]) ||
+          (b.release && b.release.transaction && b.release.transaction.txHash) ||
+          "";
         return (
           '<div class="bridge-track">' +
           "<strong>Burn #" +
@@ -342,7 +396,7 @@
           "</strong> · " +
           esc(bbcText(b.amount)) +
           " BBC · " +
-          esc(b.state) +
+          esc(verified ? "released" : b.state) +
           "<div>Burned on Base: " +
           esc((b.burn && b.burn.txHash) || "") +
           "</div>" +
@@ -352,7 +406,16 @@
           "<div>Release votes: " +
           esc(votes) +
           " / 2</div>" +
-          (rel
+          "<div>Release state: " +
+          esc(releaseState || "unknown") +
+          "</div>" +
+          "<div>" +
+          esc(releaseLabel(releaseState)) +
+          "</div>" +
+          (b.receiptStatus
+            ? "<div>Receipt: " + esc(b.receiptStatus) + "</div>"
+            : "") +
+          (verified && rel
             ? '<div>Released: <a href="' + esc(explorerTx(rel)) + '">' + esc(rel) + "</a></div>"
             : "") +
           "</div>"
@@ -376,6 +439,30 @@
     try {
       const burns = await apiGet("/api/v1/bridge/burns");
       ui.burns = (burns.items || (burns.data && burns.data.items) || []).slice();
+      const releases = (ui.status && ui.status.releases) || [];
+      for (const burn of ui.burns) {
+        const rel = releases.find((r) => String(r.burnId || "").toLowerCase() === String(burn.burnId || "").toLowerCase());
+        if (rel) {
+          burn.releaseState = rel.state || burn.releaseState;
+          burn.releaseTxids = rel.releaseTxids || burn.releaseTxids;
+          burn.receiptStatus = rel.receiptStatus || burn.receiptStatus;
+          burn.submitted = rel.submitted === true;
+        }
+        if (burn.burnId) {
+          try {
+            const votes = await apiGet("/api/v1/bridge/vault-votes?burn_id=" + encodeURIComponent(burn.burnId));
+            if (votes && votes.ok) burn.releaseVotes = { count: votes.count, required: votes.required || 2 };
+          } catch (e) {
+            // Keep the advisory vote count if the vault log read fails.
+          }
+          try {
+            const check = await apiGet("/api/v1/bridge/release-check?burn_id=" + encodeURIComponent(burn.burnId));
+            if (check && check.ok) burn.onchainReleased = check.released === true;
+          } catch (e) {
+            burn.onchainReleased = false;
+          }
+        }
+      }
     } catch (e) {
       ui.burns = [];
     }
@@ -407,13 +494,46 @@
       if (current < Number(need)) {
         throw new Error("Lock has " + current + " / " + need + " confirmations.");
       }
-      const sigsPayload = await apiGet("/api/v1/bridge/sigs?lock_nonce=" + encodeURIComponent(lockNonce));
+      const recent = (ui.status && ui.status.recentLocks) || [];
+      const recentHit =
+        recent.find((item) => String(item.lockNonce || "") === String(lockNonce)) ||
+        recent.find(
+          (item) =>
+            !item.lockNonce &&
+            String(item.to || "").toLowerCase() === String(lock.to || ui.baseAccount).toLowerCase()
+        );
+      const claimTx =
+        (recentHit && (recentHit.txid || recentHit.txHash)) ||
+        (lock.lock && lock.lock.txHash) ||
+        "";
+      const claimIndex =
+        (recentHit && recentHit.eventIndex != null ? recentHit.eventIndex : null) ??
+        ((lock.lock && lock.lock.eventIndex) || 0);
+      const claimId = window.BridgeCrypto.claimId(claimTx, claimIndex);
+      const sigsPayload = await apiGet(
+        "/api/v1/bridge/sigs?lock_nonce=" +
+          encodeURIComponent(lockNonce) +
+          "&evm_address=" +
+          encodeURIComponent(lock.to || ui.baseAccount) +
+          "&claim_id=" +
+          encodeURIComponent(claimId) +
+          "&bbc_tx_id=" +
+          encodeURIComponent(claimTx) +
+          "&bbc_event_index=" +
+          encodeURIComponent(String(claimIndex))
+      );
+      const parsedSigs = window.BridgeCrypto.parseClaimSignatures(sigsPayload);
       const C = window.BridgeCrypto;
       const msg = {
         bbcChainId: ui.cfg.bbc.chainId,
         bbcVault: ui.cfg.bbc.vaultHex,
-        bbcTxId: (lock.lock && lock.lock.txHash) || sigsPayload.bbcTxId,
-        bbcEventIndex: (lock.lock && lock.lock.eventIndex) || sigsPayload.bbcEventIndex || 0,
+        bbcTxId:
+          (recentHit && (recentHit.txid || recentHit.txHash)) ||
+          (lock.lock && lock.lock.txHash) ||
+          sigsPayload.bbcTxId,
+        bbcEventIndex:
+          (recentHit && recentHit.eventIndex != null ? recentHit.eventIndex : null) ??
+          ((lock.lock && lock.lock.eventIndex) || sigsPayload.bbcEventIndex || 0),
         lockNonce: lock.lockNonce,
         to: lock.to || ui.baseAccount,
         amount: lock.amount,
@@ -423,16 +543,28 @@
         msg
       );
       const operators = [];
-      for (const item of sigsPayload.signatures || []) {
+      for (const item of parsedSigs) {
+        let signer = String(item.signer || "");
+        if (!/^0x[0-9a-fA-F]{40}$/.test(signer)) {
+          try {
+            signer = C.recoverSigner(
+              C.claimDigest(
+                { chainId: ui.cfg.base.chainId, verifyingContract: ui.cfg.base.token },
+                msg
+              ),
+              item.signature
+            );
+          } catch (e) {
+            continue;
+          }
+        }
         const data =
           "0x" +
-          C.bytesToHex(
-            C.encodeCall("isOperator(address)", [C.pad32(C.addressBytes(item.signer))])
-          );
+          C.bytesToHex(C.encodeCall("isOperator(address)", [C.pad32(C.addressBytes(signer))]));
         const ok = decodeBool(await ethCall(data));
-        if (ok) operators.push(item.signer);
+        if (ok) operators.push(signer);
       }
-      const sorted = C.verifyAndSortClaimSigs(digest, sigsPayload.signatures || [], operators);
+      const sorted = C.verifyAndSortClaimSigs(digest, parsedSigs, operators);
       const claimedData =
         "0x" +
         C.bytesToHex(
@@ -484,7 +616,7 @@
         method: "eth_sendTransaction",
         params: [{ from: ui.baseAccount, to: ui.cfg.base.token, data }],
       });
-      setStatus("Burn submitted: " + txHash + ". Tracking finality and release votes.", "ok");
+      setStatus("Burn submitted: " + txHash + ". Tracking finality, release votes, and release state.", "ok");
       await refreshLists();
     } catch (err) {
       setStatus(err.message || String(err), "error");
@@ -583,7 +715,15 @@
     try {
       chain = await readOnChainState();
     } catch (e) {
-      chain = { tokenPaused: null, remainingClaim: 0n };
+      const vault = await readVaultViews();
+      chain = {
+        tokenPaused: null,
+        remainingClaim: 0n,
+        vaultPaused: vault.vaultPaused,
+        releaseRemaining: vault.releaseRemaining,
+        dayIndex: vault.dayIndex,
+        vaultSource: vault.source,
+      };
     }
     const defaultBbc = ui.bbcAccount || "";
     app.innerHTML =

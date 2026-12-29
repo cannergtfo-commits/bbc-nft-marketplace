@@ -85,6 +85,10 @@ pub async fn bridge_burns(State(st): State<AppState>) -> Response {
 #[derive(Deserialize)]
 pub struct SigsQuery {
     pub lock_nonce: Option<String>,
+    pub evm_address: Option<String>,
+    pub claim_id: Option<String>,
+    pub bbc_tx_id: Option<String>,
+    pub bbc_event_index: Option<u32>,
 }
 
 pub async fn bridge_sigs(State(st): State<AppState>, Query(q): Query<SigsQuery>) -> Response {
@@ -102,20 +106,273 @@ pub async fn bridge_sigs(State(st): State<AppState>, Query(q): Query<SigsQuery>)
     }
     if st.bridge.mock {
         return match st.mock_bridge.sigs_json(&st.bridge, nonce) {
-            Ok(v) => Json(v).into_response(),
+            Ok(mut v) => {
+                let recent = st
+                    .mock_bridge
+                    .status_json(&st.bridge)
+                    .get("recentLocks")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some((txid, event_index)) =
+                    crate::bridge::find_recent_lock(&recent, &nonce.to_string(), "")
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    obj.insert("bbcTxId".to_string(), serde_json::json!(txid));
+                    obj.insert("bbcEventIndex".to_string(), serde_json::json!(event_index));
+                }
+                Json(v).into_response()
+            }
             Err(e) => bad(e),
         };
     }
     if st.bridge.sigs_api.is_empty() {
         return bad("bridge signature API is not configured");
     }
-    let url = format!(
-        "{}/{}?lockNonce={}",
-        st.bridge.sigs_api.trim_end_matches('/'),
-        nonce,
-        nonce
-    );
-    proxy_get(&url).await
+    let evm = q.evm_address.clone().unwrap_or_default();
+    let claim_id = if let Some(id) = q.claim_id.clone().filter(|s| !s.is_empty()) {
+        id
+    } else if let (Some(tx), Some(index)) = (q.bbc_tx_id.as_deref(), q.bbc_event_index) {
+        match crate::bridge::parse_bytes32(tx) {
+            Ok(bytes) => format!("0x{}", hex::encode(crate::bridge::claim_id(&bytes, index))),
+            Err(_) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let urls = crate::bridge::signature_board_urls(&st.bridge.sigs_api, &evm, &claim_id);
+    if urls.is_empty() {
+        return bad("evm_address or claim_id is required");
+    }
+    let mut signatures = Vec::new();
+    for url in urls {
+        if let Ok(body) = fetch_json(&url).await {
+            for item in crate::bridge::parse_claim_signatures(&body) {
+                signatures.push(serde_json::json!({
+                    "signer": item.signer,
+                    "signature": item.signature
+                }));
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "format": "eip712-claim-v1",
+        "lockNonce": nonce.to_string(),
+        "signatures": signatures
+    }))
+    .into_response()
+}
+
+async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    let res = reqwest::Client::new()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    res.json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn bridge_vault_state(State(st): State<AppState>) -> Response {
+    if !st.bridge.enabled {
+        return disabled();
+    }
+    if st.bridge.mock {
+        return Json(st.mock_bridge.vault_views_json()).into_response();
+    }
+    if st.bridge.vault_address.is_empty() {
+        return Json(serde_json::json!({
+            "ok": false,
+            "fallback": true,
+            "error": "vault is not configured"
+        }))
+        .into_response();
+    }
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    match read_vault_views(&rpc, &st.bridge.vault_address).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => Json(serde_json::json!({
+            "ok": false,
+            "fallback": true,
+            "error": e
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BurnIdQuery {
+    pub burn_id: Option<String>,
+}
+
+pub async fn bridge_vault_votes(
+    State(st): State<AppState>,
+    Query(q): Query<BurnIdQuery>,
+) -> Response {
+    if !st.bridge.enabled {
+        return disabled();
+    }
+    let burn_id = q.burn_id.unwrap_or_default();
+    if st.bridge.mock {
+        return Json(st.mock_bridge.vault_votes_json(&burn_id)).into_response();
+    }
+    match crate::bridge::parse_bytes32(&burn_id) {
+        Ok(id) => match live_release_votes(&st.bridge.vault_address, &id).await {
+            Ok(count) => Json(serde_json::json!({
+                "ok": true,
+                "burnId": burn_id,
+                "count": count,
+                "required": 2,
+                "matchedBy": "burn_id"
+            }))
+            .into_response(),
+            Err(e) => Json(serde_json::json!({
+                "ok": false,
+                "fallback": true,
+                "error": e
+            }))
+            .into_response(),
+        },
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn bridge_release_check(
+    State(st): State<AppState>,
+    Query(q): Query<BurnIdQuery>,
+) -> Response {
+    if !st.bridge.enabled {
+        return disabled();
+    }
+    let burn_id = q.burn_id.unwrap_or_default();
+    if st.bridge.mock {
+        return Json(st.mock_bridge.release_check_json(&burn_id)).into_response();
+    }
+    match crate::bridge::parse_bytes32(&burn_id) {
+        Ok(id) => match live_release_seen(&st.bridge.vault_address, &id).await {
+            Ok(released) => Json(serde_json::json!({
+                "ok": true,
+                "burnId": burn_id,
+                "released": released
+            }))
+            .into_response(),
+            Err(e) => Json(serde_json::json!({
+                "ok": false,
+                "fallback": true,
+                "released": false,
+                "error": e
+            }))
+            .into_response(),
+        },
+        Err(e) => bad(e),
+    }
+}
+
+async fn read_vault_views(rpc: &str, vault: &str) -> Result<serde_json::Value, String> {
+    let paused = vault_call(rpc, vault, "paused").await?;
+    let remaining = vault_call(rpc, vault, "daily_remaining").await?;
+    let day = vault_call(rpc, vault, "day_index").await?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "source": "bbc_call",
+        "paused": crate::bridge::decode_vault_paused(&paused)?,
+        "dailyRemaining": crate::bridge::decode_vault_daily_remaining(&remaining)?.to_string(),
+        "dayIndex": crate::bridge::decode_vault_day_index(&day)?,
+    }))
+}
+
+async fn vault_call(rpc: &str, vault: &str, entry: &str) -> Result<String, String> {
+    let result = rpc_call(
+        rpc,
+        "bbc_call",
+        serde_json::json!({
+            "address": vault,
+            "entry": entry,
+            "args": ""
+        }),
+    )
+    .await?;
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        return Err(result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("vault view failed")
+            .to_string());
+    }
+    result
+        .get("output")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "vault view missing output".to_string())
+}
+
+fn vault_topic(name: &str) -> String {
+    let mut out = [0u8; 32];
+    for (i, b) in name.as_bytes().iter().enumerate().take(32) {
+        if let Some(slot) = out.get_mut(i) {
+            *slot = *b;
+        }
+    }
+    hex::encode(out)
+}
+
+async fn live_logs(vault: &str, topic: &str) -> Result<Vec<serde_json::Value>, String> {
+    if vault.is_empty() {
+        return Err("vault is not configured".to_string());
+    }
+    let rpc =
+        std::env::var("BBC_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8645/rpc".to_string());
+    let info = rpc_call(&rpc, "bbc_chainInfo", serde_json::json!({})).await?;
+    let best = info
+        .get("best_height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let from = best.saturating_sub(2_880);
+    let page = rpc_call(
+        &rpc,
+        "bbc_getLogs",
+        serde_json::json!({
+            "from_height": from,
+            "to_height": best,
+            "contract": vault,
+            "topic": topic,
+            "limit": 256
+        }),
+    )
+    .await?;
+    Ok(page
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+async fn live_release_votes(vault: &str, burn_id: &[u8; 32]) -> Result<u32, String> {
+    let items = live_logs(vault, &vault_topic("VaultVote")).await?;
+    let mut events = Vec::new();
+    for item in items {
+        let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        if let Ok(bytes) = hex::decode(data.trim_start_matches("0x")) {
+            events.push(bytes);
+        }
+    }
+    Ok(crate::bridge::count_release_votes(&events, burn_id))
+}
+
+async fn live_release_seen(vault: &str, burn_id: &[u8; 32]) -> Result<bool, String> {
+    let items = live_logs(vault, &vault_topic("VaultReleased")).await?;
+    for item in items {
+        let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        if let Ok(bytes) = hex::decode(data.trim_start_matches("0x"))
+            && bytes.get(..32) == Some(burn_id.as_slice())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn bridge_bbc_chain(State(st): State<AppState>) -> Response {
