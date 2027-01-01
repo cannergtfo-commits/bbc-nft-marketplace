@@ -64,11 +64,11 @@
     return (
       '<div class="panel"><h3>1. Collection details</h3>' +
       '<form id="cw-details" class="form-grid">' +
-      '<div class="field"><label>Name (1–32 characters)</label><input id="cw-name" maxlength="32" required value="' + esc(state.name) + '" /></div>' +
-      '<div class="field"><label>Symbol (optional)</label><input id="cw-symbol" maxlength="12" value="' + esc(state.symbol) + '" /></div>' +
-      '<div class="field"><label>Description</label><textarea id="cw-desc" rows="3">' + esc(state.description) + "</textarea></div>" +
-      '<div class="field"><label>Supply (1–10,000)</label><input id="cw-supply" type="number" min="1" max="10000" value="' + esc(state.supply) + '" /></div>' +
-      '<div class="field"><label>Royalty % (0–25)</label><input id="cw-royalty" type="number" min="0" max="25" step="0.1" value="' + esc(state.royaltyPct) + '" /></div>' +
+      '<div class="field"><label for="cw-name">Name (1–32 characters)</label><input id="cw-name" maxlength="32" required value="' + esc(state.name) + '" /></div>' +
+      '<div class="field"><label for="cw-symbol">Symbol (optional)</label><input id="cw-symbol" maxlength="12" value="' + esc(state.symbol) + '" /></div>' +
+      '<div class="field"><label for="cw-desc">Description</label><textarea id="cw-desc" rows="3">' + esc(state.description) + "</textarea></div>" +
+      '<div class="field"><label for="cw-supply">Supply (1–10,000)</label><input id="cw-supply" type="number" min="1" max="10000" value="' + esc(state.supply) + '" /></div>' +
+      '<div class="field"><label for="cw-royalty">Royalty % (0–25)</label><input id="cw-royalty" type="number" min="0" max="25" step="0.1" value="' + esc(state.royaltyPct) + '" /></div>' +
       '<button class="btn-primary" type="submit">Continue</button></form></div>'
     );
   }
@@ -76,7 +76,7 @@
   function artHtml() {
     return (
       '<div class="panel"><h3>2. Art &amp; metadata</h3>' +
-      "<p class=\"wallet-help\">Blazar Bazaar never stores, uploads, or proxies your images. Host them yourself on IPFS, Arweave, or HTTPS.</p>" +
+      "<p class=\"wallet-help\">Blazar Bazaar never stores, uploads, or proxies your images. Host them yourself on IPFS, Arweave, or HTTPS. Publish a small <span class=\"mono\">preview</span> or <span class=\"mono\">thumbnail</span> IPFS URI in metadata so marketplace cards can load a lighter image.</p>" +
       '<div class="cw-modes">' +
       '<label><input type="radio" name="cw-art" value="folder"' + (state.artMode === "folder" ? " checked" : "") + " /> Bring-your-own IPFS (folder of images + traits)</label>" +
       '<label><input type="radio" name="cw-art" value="uri"' + (state.artMode === "uri" ? " checked" : "") + " /> Paste an existing base URI</label>" +
@@ -579,9 +579,17 @@
       signed = await p.signAndSendTransaction(tx);
     }
     const txid = signed.txid;
+    const pending = {
+      txid,
+      contract: signed.contractAddress || "",
+      collection_id: signed.collection_id || "",
+      started: Date.now(),
+    };
+    localStorage.setItem("bbc_create_launch", JSON.stringify(pending));
     await waitConfirmations(txid, cfg.recommended_confirmations || 120);
-    const contract = signed.contractAddress || "";
+    const contract = signed.contractAddress || pending.contract || "";
     if (contract) await root.apiPost("/api/v1/create/register", { contract });
+    localStorage.removeItem("bbc_create_launch");
     showLaunchResult({ collection_id: signed.collection_id || "", mint_contract: contract, txid, confirmed: true }, false);
   }
 
@@ -597,13 +605,44 @@
 
   async function waitConfirmations(txid, need) {
     const box = $("cw-launch-result");
-    for (let i = 0; i < 40; i++) {
+    const started = Date.now();
+    while (Date.now() - started < 3 * 60 * 60 * 1000) {
+      if (document.hidden) {
+        await new Promise((r) => setTimeout(r, 20000));
+        continue;
+      }
       const st = await root.apiGet("/api/v1/chain/tx/" + encodeURIComponent(txid));
-      if (box) box.textContent = "Confirmations: " + (st.confirmations || 0) + " / " + need;
-      if (Number(st.confirmations || 0) >= Number(need)) return st;
-      await new Promise((r) => setTimeout(r, 3000));
+      const conf = Number(st.confirmations || 0);
+      if (box) {
+        box.textContent = conf >= need
+          ? "Final (" + conf + " confirmations)."
+          : conf > 0
+            ? "Included (" + conf + " / " + need + "). Final after 120 confirmations, about one hour."
+            : "Submitted. Waiting for inclusion…";
+      }
+      if (conf >= Number(need)) return st;
+      await new Promise((r) => setTimeout(r, 20000));
     }
-    throw new Error("Timed out waiting for recommended confirmations. The transaction is not final yet.");
+    throw new Error("Still waiting for 120 confirmations. Reload this page later to resume.");
+  }
+
+  async function resumeLaunchIfNeeded() {
+    let pending = null;
+    try {
+      pending = JSON.parse(localStorage.getItem("bbc_create_launch") || "null");
+    } catch (e) {
+      pending = null;
+    }
+    if (!pending || !pending.txid) return;
+    setStatus("Resuming launch confirmation for " + pending.txid, "waiting");
+    try {
+      await waitConfirmations(pending.txid, 120);
+      if (pending.contract) await root.apiPost("/api/v1/create/register", { contract: pending.contract });
+      localStorage.removeItem("bbc_create_launch");
+      showLaunchResult({ collection_id: pending.collection_id || "", mint_contract: pending.contract || "", txid: pending.txid, confirmed: true }, false);
+    } catch (e) {
+      setStatus(e.message, "error");
+    }
   }
 
   function showLaunchResult(res, demo) {
@@ -632,5 +671,6 @@
   root.renderCreateWizard = function () {
     if (typeof root.setActiveNav === "function") root.setActiveNav("create");
     render();
+    resumeLaunchIfNeeded();
   };
 })(window);
