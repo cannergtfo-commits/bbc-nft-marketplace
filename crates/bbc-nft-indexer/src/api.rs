@@ -15,11 +15,13 @@ use crate::ipfs::{cid_path_ok, fetch_bytes, ipfs_to_http, parse_metadata_json};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tower_http::compression::CompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 pub const CONTRACT_CODE_HASH: &str =
@@ -87,6 +89,16 @@ pub struct ListQuery {
     pub item_id: Option<u64>,
     pub buyer: Option<String>,
     pub limit: Option<i64>,
+    pub event_type: Option<String>,
+    pub address: Option<String>,
+    pub before_id: Option<i64>,
+    pub q: Option<String>,
+    pub include_expired: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct TxStatusQuery {
+    pub raw: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +165,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/mint", get(serve_index))
+        .route("/item/{coll}/{id}", get(share_item))
+        .route("/collection/{id}", get(share_collection))
+        .route("/robots.txt", get(serve_robots))
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/mint-art.js", get(serve_mint_art))
@@ -244,6 +259,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/chain/simulate", post(chain_simulate))
         .route("/api/v1/chain/broadcast", post(chain_broadcast))
         .route("/api/v1/chain/tx/{txid}", get(chain_tx_status))
+        .fallback(not_found_page)
         .route("/api/v1/tx/encode/launch-mint", post(tx_launch_mint))
         .route("/api/v1/ipfs/{*path}", get(ipfs_proxy))
         .route("/api/v1/listings", get(list_listings))
@@ -252,6 +268,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/collection-offers", get(list_collection_offers))
         .route("/api/v1/collection-offers/best", get(best_collection_offer))
         .route("/api/v1/activity", get(list_activity))
+        .route("/api/v1/search", get(search_marketplace))
         .route("/api/v1/account/{addr}", get(get_account))
         .route("/api/v1/profile", get(get_profile_empty))
         .route("/api/v1/profile/{address}", get(get_profile))
@@ -326,29 +343,191 @@ pub fn build_router(state: AppState) -> Router {
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
+        .layer(CompressionLayer::new().gzip(true))
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+fn asset_etag(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("\"{}\"", hex::encode(hasher.finalize()))
 }
 
-async fn serve_css() -> Response {
+fn cached_bytes(
+    content_type: &'static str,
+    bytes: &'static [u8],
+    headers: &HeaderMap,
+    cache_control: &'static str,
+) -> Response {
+    let etag = asset_etag(bytes);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == etag)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+            ],
+        )
+            .into_response();
+    }
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        STYLES_CSS,
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+        ],
+        bytes,
     )
         .into_response()
 }
 
-async fn serve_js() -> Response {
+async fn serve_index(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "text/html; charset=utf-8",
+        INDEX_HTML.as_bytes(),
+        &headers,
+        "no-cache",
+    )
+}
+
+async fn serve_css(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "text/css; charset=utf-8",
+        STYLES_CSS.as_bytes(),
+        &headers,
+        "no-cache",
+    )
+}
+
+async fn serve_js(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        APP_JS.as_bytes(),
+        &headers,
+        "no-cache",
+    )
+}
+
+async fn serve_robots() -> Response {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        APP_JS,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        "User-agent: *\nAllow: /\n",
     )
         .into_response()
+}
+
+async fn not_found_page() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" /><title>Page not found — Blazar Bazaar</title></head><body><h1>Page not found</h1><p><a href=\"/\">Back to Blazar Bazaar</a></p></body></html>",
+    )
+        .into_response()
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn spa_with_meta(title: &str, description: &str, image: &str, url: &str) -> String {
+    let mut html = INDEX_HTML.to_string();
+    html = html.replace(
+        "<title>Blazar Bazaar — BBC NFT Marketplace</title>",
+        &format!("<title>{}</title>", html_escape(title)),
+    );
+    html = html.replace(
+        "content=\"Blazar Bazaar — BBC NFT Marketplace\"",
+        &format!("content=\"{}\"", html_escape(title)),
+    );
+    html = html.replace(
+        "content=\"The NFT marketplace on Blazar Bot Chain. Discover, collect, and auction native BBC NFTs.\"",
+        &format!("content=\"{}\"", html_escape(description)),
+    );
+    html = html.replace(
+        "content=\"The NFT marketplace on Blazar Bot Chain.\"",
+        &format!("content=\"{}\"", html_escape(description)),
+    );
+    if !image.is_empty() {
+        html = html.replace(
+            "content=\"https://nft.blazarforce.net/og-image.png\"",
+            &format!("content=\"{}\"", html_escape(image)),
+        );
+    }
+    html = html.replace(
+        "content=\"https://nft.blazarforce.net/\"",
+        &format!("content=\"{}\"", html_escape(url)),
+    );
+    html
+}
+
+async fn share_item(State(st): State<AppState>, Path((coll, id)): Path<(String, u64)>) -> Response {
+    let detail = {
+        let Ok(db) = st.db.lock() else {
+            return lock_err_resp();
+        };
+        db.get_item(&coll, id).ok().flatten()
+    };
+    let Some(detail) = detail else {
+        return not_found_page().await;
+    };
+    let title = format!("{} — Blazar Bazaar", detail.item.name);
+    let description = format!(
+        "{} from {} on Blazar Bot Chain.",
+        detail.item.name, detail.item.coll_name
+    );
+    let image = if detail.item.preview_url.is_empty() {
+        detail.item.image_url.clone()
+    } else {
+        detail.item.preview_url.clone()
+    };
+    let image = if image.starts_with('/') {
+        format!("https://nft.blazarforce.net{image}")
+    } else {
+        image
+    };
+    let url = format!("https://nft.blazarforce.net/item/{coll}/{id}");
+    Html(spa_with_meta(&title, &description, &image, &url)).into_response()
+}
+
+async fn share_collection(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    let detail = {
+        let Ok(db) = st.db.lock() else {
+            return lock_err_resp();
+        };
+        db.get_collection_items(&id, crate::db::CollectionItemSort::PriceAsc, 1, 0)
+            .ok()
+            .flatten()
+    };
+    let Some(detail) = detail else {
+        return not_found_page().await;
+    };
+    let title = format!("{} — Blazar Bazaar", detail.collection.name);
+    let description = if detail.collection.description.is_empty() {
+        format!("{} on Blazar Bot Chain.", detail.collection.name)
+    } else {
+        detail.collection.description.clone()
+    };
+    let image = if detail.collection.banner_url.starts_with('/') {
+        format!(
+            "https://nft.blazarforce.net{}",
+            detail.collection.banner_url
+        )
+    } else if !detail.collection.banner_url.is_empty() {
+        detail.collection.banner_url.clone()
+    } else {
+        String::new()
+    };
+    let url = format!("https://nft.blazarforce.net/collection/{id}");
+    Html(spa_with_meta(&title, &description, &image, &url)).into_response()
 }
 
 fn brand_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
@@ -397,70 +576,58 @@ async fn serve_imperial_banner() -> Response {
     brand_asset("image/webp", IMPERIAL_BANNER)
 }
 
-async fn serve_mint_art() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        MINT_ART_JS,
+async fn serve_mint_art(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        MINT_ART_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
-async fn serve_create_pack() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        CREATE_PACK_JS,
+async fn serve_create_pack(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        CREATE_PACK_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
-async fn serve_create_wizard() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        CREATE_WIZARD_JS,
+async fn serve_create_wizard(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        CREATE_WIZARD_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
-async fn serve_bridge_js() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        BRIDGE_JS,
+async fn serve_bridge_js(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        BRIDGE_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
-async fn serve_bridge_crypto_js() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        BRIDGE_CRYPTO_JS,
+async fn serve_bridge_crypto_js(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        BRIDGE_CRYPTO_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
-async fn serve_noble_bridge_js() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        NOBLE_BRIDGE_JS,
+async fn serve_noble_bridge_js(headers: HeaderMap) -> Response {
+    cached_bytes(
+        "application/javascript; charset=utf-8",
+        NOBLE_BRIDGE_JS.as_bytes(),
+        &headers,
+        "no-cache",
     )
-        .into_response()
 }
 
 async fn serve_launch_wasm() -> Response {
@@ -575,15 +742,7 @@ async fn ipfs_proxy(State(st): State<AppState>, Path(path): Path<String>) -> Res
             return lock_err_resp();
         };
         if let Ok(Some((body, ctype))) = db.cache_get(&uri) {
-            return (
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_str(&ctype)
-                        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-                )],
-                body,
-            )
-                .into_response();
+            return ipfs_cached_response(body, &ctype);
         }
     }
     let url = match ipfs_to_http(&st.ipfs_gateway, &uri) {
@@ -604,11 +763,7 @@ async fn ipfs_proxy(State(st): State<AppState>, Path(path): Path<String>) -> Res
             if let Ok(db) = st.db.lock() {
                 let _ = db.cache_put(&uri, &body, ctype);
             }
-            (
-                [(header::CONTENT_TYPE, HeaderValue::from_static(ctype))],
-                body,
-            )
-                .into_response()
+            ipfs_cached_response(body, ctype)
         }
         Err(_) => {
             if is_ipfs_image_path(&path) {
@@ -617,6 +772,24 @@ async fn ipfs_proxy(State(st): State<AppState>, Path(path): Path<String>) -> Res
             err_resp(StatusCode::BAD_GATEWAY, "ipfs gateway unavailable")
         }
     }
+}
+
+fn ipfs_cached_response(body: Vec<u8>, ctype: &str) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(ctype)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 fn is_ipfs_image_path(path: &str) -> bool {
@@ -661,10 +834,16 @@ fn ipfs_image_fallback(path: &str) -> Response {
          </svg>"
     );
     (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            ),
+        ],
         svg,
     )
         .into_response()
@@ -701,8 +880,14 @@ pub async fn run_metadata_loop(db: SharedDb, gateway: String) {
             if let Ok(meta) = parse_metadata_json(&body) {
                 let traits = meta.traits.to_string();
                 if let Ok(g) = db.lock() {
-                    let _ =
-                        g.apply_resolved_metadata(&coll, id, &meta.name, &traits, &meta.image_uri);
+                    let _ = g.apply_resolved_metadata(
+                        &coll,
+                        id,
+                        &meta.name,
+                        &traits,
+                        &meta.image_uri,
+                        &meta.preview_uri,
+                    );
                 }
             }
         }
@@ -745,11 +930,13 @@ async fn list_offers(State(st): State<AppState>, Query(q): Query<ListQuery>) -> 
     let Ok(db) = st.db.lock() else {
         return lock_err_resp();
     };
-    match db.list_offers(
-        q.collection.as_deref(),
-        q.item_id,
-        clamp_list_limit(q.limit),
-    ) {
+    let limit = clamp_list_limit(q.limit);
+    let result = if q.include_expired.unwrap_or(false) {
+        db.list_expired_offers(q.collection.as_deref(), q.item_id, limit)
+    } else {
+        db.list_offers(q.collection.as_deref(), q.item_id, limit)
+    };
+    match result {
         Ok(v) => Json(v).into_response(),
         Err(e) => db_err_resp("api", e),
     }
@@ -797,7 +984,35 @@ async fn list_activity(State(st): State<AppState>, Query(q): Query<ListQuery>) -
         return lock_err_resp();
     };
     let limit = clamp_list_limit(q.limit);
-    match db.list_activity(q.collection.as_deref(), q.item_id, limit) {
+    let address = match q.address.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match normalize_profile_address(raw) {
+            Ok(a) => Some(a),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        },
+        _ => None,
+    };
+    match db.list_activity_filtered(
+        q.collection.as_deref(),
+        q.item_id,
+        q.event_type.as_deref().filter(|s| !s.is_empty()),
+        address.as_deref(),
+        q.before_id,
+        limit,
+    ) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => db_err_resp("api", e),
+    }
+}
+
+async fn search_marketplace(State(st): State<AppState>, Query(q): Query<ListQuery>) -> Response {
+    let query = q.q.as_deref().unwrap_or("").trim();
+    if query.is_empty() {
+        return bad_request("q query parameter is required");
+    }
+    let Ok(db) = st.db.lock() else {
+        return lock_err_resp();
+    };
+    match db.search(query, clamp_list_limit(q.limit)) {
         Ok(v) => Json(v).into_response(),
         Err(e) => db_err_resp("api", e),
     }
@@ -2074,11 +2289,17 @@ async fn chain_broadcast(State(st): State<AppState>, Json(req): Json<BroadcastRe
     }
 }
 
-async fn chain_tx_status(State(st): State<AppState>, Path(txid): Path<String>) -> Response {
+async fn chain_tx_status(
+    State(st): State<AppState>,
+    Path(txid): Path<String>,
+    Query(q): Query<TxStatusQuery>,
+) -> Response {
     if st.mode == "demo" {
         return Json(serde_json::json!({
             "txid": txid,
             "confirmations": 120,
+            "recommended_confirmations": 120,
+            "included": true,
             "final": true,
         }))
         .into_response();
@@ -2094,20 +2315,29 @@ async fn chain_tx_status(State(st): State<AppState>, Path(txid): Path<String>) -
     {
         Ok(v) => {
             let conf = v.get("confirmations").and_then(|c| c.as_u64()).unwrap_or(0);
+            let failed = v.get("status").and_then(|s| s.as_str()).is_some_and(|s| {
+                s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("error")
+            });
             let need = st
                 .db
                 .lock()
                 .ok()
                 .map(|g| g.recommended_confirmations())
                 .unwrap_or(120);
-            Json(serde_json::json!({
+            let mut body = serde_json::json!({
                 "txid": txid,
                 "confirmations": conf,
                 "recommended_confirmations": need,
-                "final": conf >= need,
-                "tx": v,
-            }))
-            .into_response()
+                "included": conf > 0,
+                "failed": failed,
+                "final": conf >= need && !failed,
+            });
+            if q.raw.unwrap_or(false)
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("tx".to_string(), v);
+            }
+            Json(body).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
     }
@@ -3910,6 +4140,111 @@ mod tests {
             assert!(text.contains("class=\"hidden\""));
             assert!(!text.contains("id=\"nav-bridge\" class=\"active\""));
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn qol_listings_offers_activity_and_cache_headers() {
+        let Some(db) = Db::open(":memory:").ok() else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let state = AppState {
+            db: Arc::new(Mutex::new(db)),
+            mode: "demo".to_string(),
+            market_contract: "cc".repeat(32),
+            mint_contract: "rbbc1qimperialtesseraemintdemo000000000000".to_string(),
+            offers_contract: "rbbc1qblazarbazaaroffersdemo000000000000".to_string(),
+            ipfs_gateway: "https://ipfs.io/ipfs".to_string(),
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
+            bridge: crate::bridge::BridgeConfig::default(),
+            mock_bridge: crate::bridge::MockBridge::new(),
+        };
+        let app = build_router(state);
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let listings = client.get(format!("{base}/api/v1/listings")).send().await;
+        assert!(listings.is_ok());
+        if let Ok(r) = listings {
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let rows = body.as_array().cloned().unwrap_or_default();
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|row| row.get("image_url").is_some()));
+        }
+
+        let js = client
+            .get(format!("{base}/app.js"))
+            .header("Accept-Encoding", "gzip")
+            .send()
+            .await;
+        assert!(js.is_ok());
+        if let Ok(r) = js {
+            assert_eq!(r.status(), 200);
+            assert!(r.headers().get("etag").is_some());
+            assert_eq!(
+                r.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache")
+            );
+            assert_eq!(
+                r.headers()
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip")
+            );
+        }
+
+        let page1 = client
+            .get(format!("{base}/api/v1/activity?limit=2"))
+            .send()
+            .await;
+        assert!(page1.is_ok());
+        if let Ok(r) = page1 {
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let rows = body.as_array().cloned().unwrap_or_default();
+            assert_eq!(rows.len(), 2);
+            let before = rows
+                .last()
+                .and_then(|v| v.get("id"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let page2 = client
+                .get(format!("{base}/api/v1/activity?limit=2&before_id={before}"))
+                .send()
+                .await;
+            assert!(page2.is_ok());
+            if let Ok(r2) = page2 {
+                let body2: serde_json::Value = r2.json().await.unwrap_or_default();
+                let rows2 = body2.as_array().cloned().unwrap_or_default();
+                assert!(!rows2.is_empty());
+                assert!(rows2.iter().all(|v| {
+                    v.get("id").and_then(|id| id.as_i64()).unwrap_or(i64::MAX) < before
+                }));
+            }
+        }
+
+        let missing = client
+            .get(format!("{base}/this-page-does-not-exist"))
+            .send()
+            .await;
+        assert!(missing.is_ok());
+        if let Ok(r) = missing {
+            assert_eq!(r.status(), 404);
+            let txt = r.text().await.unwrap_or_default();
+            assert!(txt.contains("Page not found"));
+        }
+
         server.abort();
     }
 }

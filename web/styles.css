@@ -5,8 +5,8 @@
   --text: #04111d;
   --text-muted: #5a6a7e;
   --border: #e5e8eb;
-  --accent: #2081e2;
-  --accent-hover: #1868b7;
+  --accent: #1868b7;
+  --accent-hover: #0f4f8c;
   --accent-soft: #e8f3fd;
   --success: #1b8f5a;
   --warn: #c77700;
@@ -42,7 +42,12 @@ body {
 }
 a { color: inherit; text-decoration: none; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; overflow-wrap: anywhere; word-break: break-word; }
-html, body { max-width: 100%; overflow-x: clip; }
+html, body { max-width: 100%; overflow-x: hidden; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .container { max-width: 1280px; margin: 0 auto; padding: 0 20px; }
 
 .topbar {
@@ -604,3 +609,38 @@ button.ext-unavailable { color: var(--text-muted); border-style: dashed; }
 }
 .bridge-track a { color: var(--accent); font-weight: 600; }
 .bridge-track .btn-primary { margin-top: 8px; }
+
+.nft-card { color: inherit; }
+.table-wrap { overflow-x: auto; }
+.inline-error { color: #9b2335; font-size: 0.88rem; margin: 8px 0 0; }
+.tx-summary { display: grid; gap: 6px; margin: 0 0 12px; }
+.tx-progress { margin-top: 10px; }
+.tx-progress .pill { margin-right: 6px; }
+.filter-toggle { display: none; }
+.share-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 14px; }
+.pending-note { color: var(--text-muted); font-size: 0.88rem; }
+
+@media (max-width: 760px) {
+  .topbar { position: static; }
+  .topbar-inner { padding: 8px 12px; gap: 8px; }
+  .brand-text small { display: none; }
+  .nav-links { gap: 8px 12px; }
+  .nav-links a { font-size: 0.84rem; padding: 2px; }
+  .search-wrap { min-width: 100%; order: 3; }
+  .status-strip { font-size: 0.74rem; }
+  .hero { padding: 18px; }
+  .hero h1 { font-size: 1.45rem; }
+  .filter-toggle { display: inline-flex; margin: 0 0 12px; }
+  .sidebar.collapsed { display: none; }
+  .item-layout { display: flex; flex-direction: column; }
+  .item-layout .item-main { order: -1; }
+  table.stack-table thead { display: none; }
+  table.stack-table, table.stack-table tbody, table.stack-table tr, table.stack-table td {
+    display: block; width: 100%;
+  }
+  table.stack-table tr {
+    border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-bottom: 10px;
+    background: var(--bg-card);
+  }
+  table.stack-table td { border: 0; padding: 4px 0; }
+}

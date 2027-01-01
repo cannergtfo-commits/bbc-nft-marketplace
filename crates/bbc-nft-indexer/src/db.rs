@@ -92,6 +92,7 @@ pub struct ItemDto {
     pub confirmations: u64,
     pub metadata_uri: String,
     pub image_url: String,
+    pub preview_url: String,
     pub listing: Option<ListingDto>,
     pub auction: Option<AuctionDto>,
 }
@@ -171,6 +172,7 @@ pub struct ListingDto {
     pub price_bbc: String,
     pub status: String,
     pub created_height: u64,
+    pub image_url: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -193,6 +195,7 @@ pub struct AuctionDto {
     pub highest_bid_base: String,
     pub highest_bid_bbc: String,
     pub status: String,
+    pub image_url: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -223,6 +226,14 @@ pub struct CollectionOfferDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SearchResultDto {
+    pub query: String,
+    pub collections: Vec<CollectionDto>,
+    pub items: Vec<ItemDto>,
+    pub listings: Vec<ListingDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ActivityDto {
     pub id: i64,
     pub event_type: String,
@@ -244,6 +255,7 @@ pub struct CollectionDetailDto {
     pub collection: CollectionDto,
     pub items: Vec<ItemDto>,
     pub collection_offers: Vec<CollectionOfferDto>,
+    pub expired_collection_offers: Vec<CollectionOfferDto>,
     pub best_collection_offer: Option<CollectionOfferDto>,
     pub items_total: i64,
     pub items_limit: i64,
@@ -287,7 +299,9 @@ impl CollectionItemSort {
 pub struct ItemDetailDto {
     pub item: ItemDto,
     pub offers: Vec<OfferDto>,
+    pub expired_offers: Vec<OfferDto>,
     pub collection_offers: Vec<CollectionOfferDto>,
+    pub expired_collection_offers: Vec<CollectionOfferDto>,
     pub best_collection_offer: Option<CollectionOfferDto>,
     pub activity: Vec<ActivityDto>,
 }
@@ -603,6 +617,7 @@ impl Db {
                 origin TEXT NOT NULL DEFAULT '',
                 metadata_uri TEXT NOT NULL DEFAULT '',
                 image_uri TEXT NOT NULL DEFAULT '',
+                preview_uri TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (coll_id, item_id)
             );
             CREATE TABLE IF NOT EXISTS mint_state (
@@ -828,6 +843,11 @@ impl Db {
             if !names.iter().any(|n| n == "image_uri") {
                 conn.execute_batch(
                     "ALTER TABLE items ADD COLUMN image_uri TEXT NOT NULL DEFAULT ''",
+                )?;
+            }
+            if !names.iter().any(|n| n == "preview_uri") {
+                conn.execute_batch(
+                    "ALTER TABLE items ADD COLUMN preview_uri TEXT NOT NULL DEFAULT ''",
                 )?;
             }
         }
@@ -2390,14 +2410,15 @@ impl Db {
             [],
             |r| r.get(0),
         )?;
+        let head = i64::try_from(self.indexed_height()).unwrap_or(i64::MAX);
         let active_offers: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM offers WHERE status = 'active'",
-            [],
+            "SELECT COUNT(*) FROM offers WHERE status = 'active' AND expires_at >= ?1",
+            params![head],
             |r| r.get(0),
         )?;
         let active_collection_offers: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM collection_offers WHERE status = 'active' AND remaining > 0",
-            [],
+            "SELECT COUNT(*) FROM collection_offers WHERE status = 'active' AND remaining > 0 AND expires_at >= ?1",
+            params![head],
             |r| r.get(0),
         )?;
         let mut stmt = self.conn.prepare(
@@ -2661,11 +2682,14 @@ impl Db {
         let (items, items_total) =
             self.list_items_for_collection(coll_id, sort, items_limit, items_offset)?;
         let collection_offers = self.list_collection_offers(Some(coll_id), None, MAX_LIST_LIMIT)?;
+        let expired_collection_offers =
+            self.list_expired_collection_offers(Some(coll_id), MAX_LIST_LIMIT)?;
         let best_collection_offer = collection_offers.first().cloned();
         Ok(Some(CollectionDetailDto {
             collection,
             items,
             collection_offers,
+            expired_collection_offers,
             best_collection_offer,
             items_total,
             items_limit,
@@ -2699,6 +2723,7 @@ impl Db {
         let auction = self.find_active_auction_for_item(&coll_id, item_id)?;
         let traits = serde_json::from_str(&traits_json).unwrap_or_else(|_| serde_json::json!([]));
         let image_url = media_proxy_url(&image_uri).unwrap_or_default();
+        let preview_url = self.item_preview_url(&coll_id, item_id);
         Ok(ItemDto {
             coll_id,
             coll_name,
@@ -2717,9 +2742,25 @@ impl Db {
             confirmations,
             metadata_uri,
             image_url,
+            preview_url,
             listing,
             auction,
         })
+    }
+
+    fn item_preview_url(&self, coll_id: &str, item_id: u64) -> String {
+        let uri: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(preview_uri, '') FROM items WHERE coll_id = ?1 AND item_id = ?2",
+                params![coll_id, item_key(item_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        media_proxy_url(&uri).unwrap_or_default()
     }
 
     fn list_items_for_collection(
@@ -2868,13 +2909,19 @@ impl Db {
             muri, iuri,
         )?;
         let offers = self.list_offers(Some(coll_id), Some(item_id), MAX_LIST_LIMIT)?;
+        let expired_offers =
+            self.list_expired_offers(Some(coll_id), Some(item_id), MAX_LIST_LIMIT)?;
         let collection_offers = self.list_collection_offers(Some(coll_id), None, MAX_LIST_LIMIT)?;
+        let expired_collection_offers =
+            self.list_expired_collection_offers(Some(coll_id), MAX_LIST_LIMIT)?;
         let best_collection_offer = collection_offers.first().cloned();
         let activity = self.list_activity(Some(coll_id), Some(item_id), 50)?;
         Ok(Some(ItemDetailDto {
             item,
             offers,
+            expired_offers,
             collection_offers,
+            expired_collection_offers,
             best_collection_offer,
             activity,
         }))
@@ -2887,29 +2934,14 @@ impl Db {
     ) -> Result<Option<ListingDto>, rusqlite::Error> {
         self.conn
             .query_row(
-                "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+                "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
                  FROM listings l
                  LEFT JOIN collections c ON c.id = l.coll_id
                  LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
                  WHERE l.coll_id = ?1 AND l.item_id = ?2 AND l.status IN ('pending', 'active')
-                 ORDER BY l.id DESC LIMIT 1",
+             ORDER BY l.id DESC LIMIT 1",
                 params![coll_id, item_key(item_id)],
-                |r| {
-                    let price_base: String = r.get(7)?;
-                    Ok(ListingDto {
-                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                        coll_id: r.get(1)?,
-                        coll_name: r.get(2)?,
-                        item_id: parse_item_key(&r.get::<_, String>(3)?),
-                        item_name: r.get(4)?,
-                        art_seed: r.get(5)?,
-                        seller: r.get(6)?,
-                        price_bbc: format_bbc(parse_base_or_zero(&price_base)),
-                        price_base,
-                        status: r.get(8)?,
-                        created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
-                    })
-                },
+                Self::map_listing_row,
             )
             .optional()
     }
@@ -2922,38 +2954,14 @@ impl Db {
         let head = self.indexed_height();
         self.conn
             .query_row(
-                "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+                "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
                  FROM auctions a
                  LEFT JOIN collections c ON c.id = a.coll_id
                  LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
                  WHERE a.coll_id = ?1 AND a.item_id = ?2 AND a.status IN ('pending', 'active')
                  ORDER BY a.id DESC LIMIT 1",
                 params![coll_id, item_key(item_id)],
-                |r| {
-                    let reserve_base: String = r.get(7)?;
-                    let end_height = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
-                    let highest_bid_base: String = r.get(13)?;
-                    Ok(AuctionDto {
-                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                        coll_id: r.get(1)?,
-                        coll_name: r.get(2)?,
-                        item_id: parse_item_key(&r.get::<_, String>(3)?),
-                        item_name: r.get(4)?,
-                        art_seed: r.get(5)?,
-                        seller: r.get(6)?,
-                        reserve_bbc: format_bbc(parse_base_or_zero(&reserve_base)),
-                        reserve_base,
-                        min_increment_bps: u16::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-                        start_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
-                        end_height,
-                        blocks_remaining: end_height.saturating_sub(head),
-                        extended_blocks: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
-                        highest_bidder: r.get(12)?,
-                        highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
-                        highest_bid_base,
-                        status: r.get(14)?,
-                    })
-                },
+                |r| Self::map_auction_row(r, head),
             )
             .optional()
     }
@@ -2964,7 +2972,7 @@ impl Db {
         limit: i64,
     ) -> Result<Vec<ListingDto>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
              FROM listings l
              LEFT JOIN collections c ON c.id = l.coll_id
              LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
@@ -2972,22 +2980,10 @@ impl Db {
              ORDER BY l.created_height DESC, l.id DESC LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![coll_filter, clamp_list_limit(Some(limit))], |r| {
-                let price_base: String = r.get(7)?;
-                Ok(ListingDto {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    coll_id: r.get(1)?,
-                    coll_name: r.get(2)?,
-                    item_id: parse_item_key(&r.get::<_, String>(3)?),
-                    item_name: r.get(4)?,
-                    art_seed: r.get(5)?,
-                    seller: r.get(6)?,
-                    price_bbc: format_bbc(parse_base_or_zero(&price_base)),
-                    price_base,
-                    status: r.get(8)?,
-                    created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
-                })
-            })?
+            .query_map(
+                params![coll_filter, clamp_list_limit(Some(limit))],
+                Self::map_listing_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2999,7 +2995,7 @@ impl Db {
     ) -> Result<Vec<AuctionDto>, rusqlite::Error> {
         let head = self.indexed_height();
         let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
              FROM auctions a
              LEFT JOIN collections c ON c.id = a.coll_id
              LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
@@ -3008,29 +3004,7 @@ impl Db {
         )?;
         let rows = stmt
             .query_map(params![coll_filter, clamp_list_limit(Some(limit))], |r| {
-                let reserve_base: String = r.get(7)?;
-                let end_height = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
-                let highest_bid_base: String = r.get(13)?;
-                Ok(AuctionDto {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    coll_id: r.get(1)?,
-                    coll_name: r.get(2)?,
-                    item_id: parse_item_key(&r.get::<_, String>(3)?),
-                    item_name: r.get(4)?,
-                    art_seed: r.get(5)?,
-                    seller: r.get(6)?,
-                    reserve_bbc: format_bbc(parse_base_or_zero(&reserve_base)),
-                    reserve_base,
-                    min_increment_bps: u16::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-                    start_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
-                    end_height,
-                    blocks_remaining: end_height.saturating_sub(head),
-                    extended_blocks: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
-                    highest_bidder: r.get(12)?,
-                    highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
-                    highest_bid_base,
-                    status: r.get(14)?,
-                })
+                Self::map_auction_row(r, head)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -3042,33 +3016,53 @@ impl Db {
         item_filter: Option<u64>,
         limit: i64,
     ) -> Result<Vec<OfferDto>, rusqlite::Error> {
+        self.list_offers_filtered(coll_filter, item_filter, limit, false)
+    }
+
+    pub fn list_expired_offers(
+        &self,
+        coll_filter: Option<&str>,
+        item_filter: Option<u64>,
+        limit: i64,
+    ) -> Result<Vec<OfferDto>, rusqlite::Error> {
+        self.list_offers_filtered(coll_filter, item_filter, limit, true)
+    }
+
+    fn list_offers_filtered(
+        &self,
+        coll_filter: Option<&str>,
+        item_filter: Option<u64>,
+        limit: i64,
+        expired: bool,
+    ) -> Result<Vec<OfferDto>, rusqlite::Error> {
         let iid = item_filter.map(item_key);
-        let mut stmt = self.conn.prepare(
+        let head = i64::try_from(self.indexed_height()).unwrap_or(i64::MAX);
+        let expiry_clause = if expired {
+            "expires_at < ?4"
+        } else {
+            "expires_at >= ?4"
+        };
+        let sql = format!(
             "SELECT id, coll_id, item_id, buyer, amount_base, expires_at, status
              FROM offers
              WHERE status = 'active'
+               AND {expiry_clause}
                AND (?1 IS NULL OR coll_id = ?1)
                AND (?2 IS NULL OR item_id = ?2)
-             ORDER BY id DESC LIMIT ?3",
-        )?;
-        let rows = stmt
+             ORDER BY id DESC LIMIT ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt
             .query_map(
-                params![coll_filter, iid, clamp_list_limit(Some(limit))],
-                |r| {
-                    let amount_base: String = r.get(4)?;
-                    Ok(OfferDto {
-                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                        coll_id: r.get(1)?,
-                        item_id: parse_item_key(&r.get::<_, String>(2)?),
-                        buyer: r.get(3)?,
-                        amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
-                        amount_base,
-                        expires_at: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                        status: r.get(6)?,
-                    })
-                },
+                params![coll_filter, iid, clamp_list_limit(Some(limit)), head],
+                Self::map_offer_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        if expired {
+            for offer in &mut rows {
+                offer.status = "expired".to_string();
+            }
+        }
         Ok(rows)
     }
 
@@ -3083,26 +3077,16 @@ impl Db {
              FROM collection_offers o
              LEFT JOIN collections c ON c.id = o.coll_id
              WHERE o.status = 'active' AND o.remaining > 0
+               AND o.expires_at >= ?3
                AND (?1 IS NULL OR o.coll_id = ?1)
                AND (?2 IS NULL OR o.buyer = ?2)",
         )?;
+        let head = i64::try_from(self.indexed_height()).unwrap_or(i64::MAX);
         let mut rows = stmt
-            .query_map(params![coll_filter, buyer_filter], |r| {
-                let price_base: String = r.get(4)?;
-                Ok(CollectionOfferDto {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    coll_id: r.get(1)?,
-                    coll_name: r.get(2)?,
-                    buyer: r.get(3)?,
-                    price_bbc: format_bbc(parse_base_or_zero(&price_base)),
-                    price_base,
-                    quantity: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                    remaining: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                    expires_at: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
-                    status: r.get(8)?,
-                    created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
-                })
-            })?
+            .query_map(
+                params![coll_filter, buyer_filter, head],
+                Self::map_collection_offer_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         rows.sort_by(|a, b| {
             parse_base_or_zero(&b.price_base)
@@ -3110,6 +3094,33 @@ impl Db {
                 .then(b.id.cmp(&a.id))
         });
         rows.truncate(usize::try_from(clamp_list_limit(Some(limit))).unwrap_or(100));
+        Ok(rows)
+    }
+
+    pub fn list_expired_collection_offers(
+        &self,
+        coll_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CollectionOfferDto>, rusqlite::Error> {
+        let head = i64::try_from(self.indexed_height()).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
+             FROM collection_offers o
+             LEFT JOIN collections c ON c.id = o.coll_id
+             WHERE o.status = 'active' AND o.remaining > 0
+               AND o.expires_at < ?2
+               AND (?1 IS NULL OR o.coll_id = ?1)
+             ORDER BY o.id DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![coll_filter, head, clamp_list_limit(Some(limit))],
+                Self::map_collection_offer_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for offer in &mut rows {
+            offer.status = "expired".to_string();
+        }
         Ok(rows)
     }
 
@@ -3129,6 +3140,18 @@ impl Db {
         item_filter: Option<u64>,
         limit: i64,
     ) -> Result<Vec<ActivityDto>, rusqlite::Error> {
+        self.list_activity_filtered(coll_filter, item_filter, None, None, None, limit)
+    }
+
+    pub fn list_activity_filtered(
+        &self,
+        coll_filter: Option<&str>,
+        item_filter: Option<u64>,
+        event_filter: Option<&str>,
+        address_filter: Option<&str>,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<ActivityDto>, rusqlite::Error> {
         let head = self.indexed_height();
         let iid = item_filter.map(item_key);
         let mut stmt = self.conn.prepare(
@@ -3138,29 +3161,42 @@ impl Db {
              LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
              WHERE (?1 IS NULL OR a.coll_id = ?1)
                AND (?2 IS NULL OR a.item_id = ?2)
-             ORDER BY a.block_height DESC, a.id DESC LIMIT ?3",
+               AND (?3 IS NULL OR a.event_type = ?3)
+               AND (?4 IS NULL OR a.from_addr = ?4 OR a.to_addr = ?4)
+               AND (?5 IS NULL OR a.id < ?5)
+             ORDER BY a.block_height DESC, a.id DESC LIMIT ?6",
         )?;
         let rows = stmt
-            .query_map(params![coll_filter, iid, limit], |r| {
-                let amount_base: String = r.get(8)?;
-                let royalty_base: String = r.get(9)?;
-                let bh = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
-                Ok(ActivityDto {
-                    id: r.get(0)?,
-                    event_type: r.get(1)?,
-                    coll_id: r.get(2)?,
-                    coll_name: r.get(3)?,
-                    item_id: parse_item_key(&r.get::<_, String>(4)?),
-                    item_name: r.get(5)?,
-                    from_addr: r.get(6)?,
-                    to_addr: r.get(7)?,
-                    amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
-                    royalty_bbc: format_bbc(parse_base_or_zero(&royalty_base)),
-                    block_height: bh,
-                    confirmations: head.saturating_sub(bh).saturating_add(1),
-                    txid: r.get(11)?,
-                })
-            })?
+            .query_map(
+                params![
+                    coll_filter,
+                    iid,
+                    event_filter,
+                    address_filter,
+                    before_id,
+                    limit
+                ],
+                |r| {
+                    let amount_base: String = r.get(8)?;
+                    let royalty_base: String = r.get(9)?;
+                    let bh = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+                    Ok(ActivityDto {
+                        id: r.get(0)?,
+                        event_type: r.get(1)?,
+                        coll_id: r.get(2)?,
+                        coll_name: r.get(3)?,
+                        item_id: parse_item_key(&r.get::<_, String>(4)?),
+                        item_name: r.get(5)?,
+                        from_addr: r.get(6)?,
+                        to_addr: r.get(7)?,
+                        amount_bbc: format_bbc(parse_base_or_zero(&amount_base)),
+                        royalty_bbc: format_bbc(parse_base_or_zero(&royalty_base)),
+                        block_height: bh,
+                        confirmations: head.saturating_sub(bh).saturating_add(1),
+                        txid: r.get(11)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -3256,6 +3292,7 @@ impl Db {
 
     fn map_listing_row(r: &rusqlite::Row<'_>) -> Result<ListingDto, rusqlite::Error> {
         let price_base: String = r.get(7)?;
+        let image_uri: String = r.get(10).unwrap_or_default();
         Ok(ListingDto {
             id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
             coll_id: r.get(1)?,
@@ -3268,6 +3305,7 @@ impl Db {
             price_base,
             status: r.get(8)?,
             created_height: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+            image_url: media_proxy_url(&image_uri).unwrap_or_default(),
         })
     }
 
@@ -3294,6 +3332,8 @@ impl Db {
             highest_bid_bbc: format_bbc(parse_base_or_zero(&highest_bid_base)),
             highest_bid_base,
             status: r.get(14)?,
+            image_url: media_proxy_url(&r.get::<_, String>(15).unwrap_or_default())
+                .unwrap_or_default(),
         })
     }
 
@@ -3355,6 +3395,7 @@ impl Db {
         let confirmations = head.saturating_sub(minted_height).saturating_add(1);
         let traits = serde_json::from_str(&traits_json).unwrap_or_else(|_| serde_json::json!([]));
         let image_url = media_proxy_url(&image_uri).unwrap_or_default();
+        let preview_url = self.item_preview_url(&coll_id, item_id);
         ItemDto {
             coll_id,
             coll_name,
@@ -3373,6 +3414,7 @@ impl Db {
             confirmations,
             metadata_uri,
             image_url,
+            preview_url,
             listing,
             auction,
         }
@@ -3438,7 +3480,7 @@ impl Db {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut listing_stmt = self.conn.prepare(
-            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height
+            "SELECT l.id, l.coll_id, COALESCE(c.name, 'Collection ' || substr(l.coll_id, 1, 8)), l.item_id, COALESCE(i.name, 'Item #' || l.item_id), COALESCE(i.art_seed, ''), l.seller, l.price_base, l.status, l.created_height, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
              FROM listings l
              LEFT JOIN collections c ON c.id = l.coll_id
              LEFT JOIN items i ON i.coll_id = l.coll_id AND i.item_id = l.item_id
@@ -3457,7 +3499,7 @@ impl Db {
 
         let head = self.indexed_height();
         let mut auction_stmt = self.conn.prepare(
-            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status
+            "SELECT a.id, a.coll_id, COALESCE(c.name, 'Collection ' || substr(a.coll_id, 1, 8)), a.item_id, COALESCE(i.name, 'Item #' || a.item_id), COALESCE(i.art_seed, ''), a.seller, a.reserve_base, a.min_increment_bps, a.start_height, a.end_height, a.extended_blocks, a.highest_bidder, a.highest_bid_base, a.status, COALESCE(NULLIF(i.preview_uri, ''), i.image_uri, '')
              FROM auctions a
              LEFT JOIN collections c ON c.id = a.coll_id
              LEFT JOIN items i ON i.coll_id = a.coll_id AND i.item_id = a.item_id
@@ -3481,17 +3523,23 @@ impl Db {
              FROM offers o
              INNER JOIN items i ON i.coll_id = o.coll_id AND i.item_id = o.item_id
              LEFT JOIN collections c ON c.id = o.coll_id
-             WHERE i.owner = ?1 AND o.status = 'active'
+             WHERE i.owner = ?1 AND o.status = 'active' AND o.expires_at >= ?2
              ORDER BY o.id DESC",
         )?;
         let owned_item_offers: Vec<ProfileOfferDto> = owned_offer_stmt
-            .query_map(params![addr], |r| {
-                Ok(ProfileOfferDto {
-                    offer: Self::map_offer_row(r)?,
-                    coll_name: r.get(7)?,
-                    item_name: r.get(8)?,
-                })
-            })?
+            .query_map(
+                params![
+                    addr,
+                    i64::try_from(self.indexed_height()).unwrap_or(i64::MAX)
+                ],
+                |r| {
+                    Ok(ProfileOfferDto {
+                        offer: Self::map_offer_row(r)?,
+                        coll_name: r.get(7)?,
+                        item_name: r.get(8)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         let mut top_offer_by_item: HashMap<String, OfferDto> = HashMap::new();
         let mut offers_received = Vec::new();
@@ -3526,7 +3574,8 @@ impl Db {
              WHERE o.buyer = ?1 AND o.status = 'active'
              ORDER BY o.id DESC LIMIT ?2",
         )?;
-        let offers_made: Vec<ProfileOfferDto> = made_offer_stmt
+        let head_u = self.indexed_height();
+        let mut offers_made: Vec<ProfileOfferDto> = made_offer_stmt
             .query_map(params![addr, MAX_LIST_LIMIT], |r| {
                 Ok(ProfileOfferDto {
                     offer: Self::map_offer_row(r)?,
@@ -3535,6 +3584,11 @@ impl Db {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut offers_made {
+            if row.offer.expires_at < head_u {
+                row.offer.status = "expired".to_string();
+            }
+        }
 
         let mut coll_made_stmt = self.conn.prepare(
             "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
@@ -3543,25 +3597,35 @@ impl Db {
              WHERE o.buyer = ?1 AND o.status = 'active' AND o.remaining > 0
              ORDER BY o.id DESC LIMIT ?2",
         )?;
-        let collection_offers_made: Vec<CollectionOfferDto> = coll_made_stmt
+        let mut collection_offers_made: Vec<CollectionOfferDto> = coll_made_stmt
             .query_map(
                 params![addr, MAX_LIST_LIMIT],
                 Self::map_collection_offer_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        for offer in &mut collection_offers_made {
+            if offer.expires_at < head_u {
+                offer.status = "expired".to_string();
+            }
+        }
 
         let mut coll_recv_stmt = self.conn.prepare(
             "SELECT o.id, o.coll_id, COALESCE(c.name, 'Collection ' || substr(o.coll_id, 1, 8)), o.buyer, o.price_base, o.quantity, o.remaining, o.expires_at, o.status, o.created_height
              FROM collection_offers o
              LEFT JOIN collections c ON c.id = o.coll_id
              WHERE o.status = 'active' AND o.remaining > 0
+               AND o.expires_at >= ?3
                AND o.buyer != ?1
                AND o.coll_id IN (SELECT DISTINCT coll_id FROM items WHERE owner = ?1)
              ORDER BY o.id DESC LIMIT ?2",
         )?;
         let mut collection_offers_received: Vec<CollectionOfferDto> = coll_recv_stmt
             .query_map(
-                params![addr, MAX_LIST_LIMIT],
+                params![
+                    addr,
+                    MAX_LIST_LIMIT,
+                    i64::try_from(head_u).unwrap_or(i64::MAX)
+                ],
                 Self::map_collection_offer_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3577,10 +3641,14 @@ impl Db {
              FROM collection_offers o
              LEFT JOIN collections c ON c.id = o.coll_id
              WHERE o.status = 'active' AND o.remaining > 0
+               AND o.expires_at >= ?2
                AND o.coll_id IN (SELECT DISTINCT coll_id FROM items WHERE owner = ?1)",
         )?;
         let best_rows: Vec<CollectionOfferDto> = best_stmt
-            .query_map(params![addr], Self::map_collection_offer_row)?
+            .query_map(
+                params![addr, i64::try_from(head_u).unwrap_or(i64::MAX)],
+                Self::map_collection_offer_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         for offer in best_rows {
             match best_coll_offer.get(&offer.coll_id) {
@@ -3893,13 +3961,22 @@ impl Db {
         name: &str,
         traits_json: &str,
         image_uri: &str,
+        preview_uri: &str,
     ) -> Result<(), rusqlite::Error> {
         self.conn.execute(
             "UPDATE items SET name = CASE WHEN ?1 <> '' THEN ?1 ELSE name END,
                               traits_json = ?2,
-                              image_uri = CASE WHEN ?3 <> '' THEN ?3 ELSE image_uri END
-             WHERE coll_id = ?4 AND item_id = ?5",
-            params![name, traits_json, image_uri, coll_id, item_key(item_id)],
+                              image_uri = CASE WHEN ?3 <> '' THEN ?3 ELSE image_uri END,
+                              preview_uri = CASE WHEN ?4 <> '' THEN ?4 ELSE preview_uri END
+             WHERE coll_id = ?5 AND item_id = ?6",
+            params![
+                name,
+                traits_json,
+                image_uri,
+                preview_uri,
+                coll_id,
+                item_key(item_id)
+            ],
         )?;
         Ok(())
     }
@@ -4838,6 +4915,102 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn search(&self, query: &str, limit: i64) -> Result<SearchResultDto, rusqlite::Error> {
+        let q = query.trim();
+        let take = clamp_list_limit(Some(limit));
+        let like = format!("%{q}%");
+        let mut collections = Vec::new();
+        if !q.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM collections
+                 WHERE name LIKE ?1 OR id LIKE ?1 OR creator LIKE ?1
+                 LIMIT ?2",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map(params![like, take], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let ranked = self.list_collections(MAX_LIST_LIMIT)?;
+            for coll in ranked {
+                if ids.iter().any(|id| id == &coll.id) {
+                    collections.push(coll);
+                }
+            }
+        }
+        let mut items = Vec::new();
+        if !q.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.coll_id, COALESCE(c.name, 'Collection ' || substr(i.coll_id, 1, 8)), i.item_id, i.name, i.owner, i.creator, i.supply, i.metadata_hash, i.frozen, COALESCE(c.royalty_bps, 0), i.traits_json, i.art_seed, i.minted_height, COALESCE(i.metadata_uri, ''), COALESCE(i.image_uri, '')
+                 FROM items i LEFT JOIN collections c ON c.id = i.coll_id
+                 WHERE i.name LIKE ?1 OR i.item_id = ?2 OR i.owner LIKE ?1 OR i.coll_id LIKE ?1
+                 ORDER BY i.minted_height DESC LIMIT ?3",
+            )?;
+            let rows: Vec<_> = stmt
+                .query_map(params![like, q, take], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        parse_item_key(&r.get::<_, String>(2)?),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)? != 0,
+                        u16::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+                        r.get::<_, String>(13)?,
+                        r.get::<_, String>(14)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (
+                cid,
+                cname,
+                iid,
+                name,
+                owner,
+                creator,
+                supply,
+                mhash,
+                frozen,
+                roy,
+                tjson,
+                seed,
+                mh,
+                muri,
+                iuri,
+            ) in rows
+            {
+                items.push(self.build_item_dto(
+                    cid, cname, iid, name, owner, creator, supply, mhash, frozen, roy, tjson, seed,
+                    mh, muri, iuri,
+                )?);
+            }
+        }
+        let listings = if q.is_empty() {
+            Vec::new()
+        } else {
+            self.list_listings(None, MAX_LIST_LIMIT)?
+                .into_iter()
+                .filter(|l| {
+                    l.item_name.to_lowercase().contains(&q.to_lowercase())
+                        || l.coll_name.to_lowercase().contains(&q.to_lowercase())
+                        || l.seller.contains(q)
+                        || l.coll_id.contains(q)
+                })
+                .take(usize::try_from(take).unwrap_or(100))
+                .collect()
+        };
+        Ok(SearchResultDto {
+            query: q.to_string(),
+            collections,
+            items,
+            listings,
+        })
     }
 }
 
@@ -5843,5 +6016,123 @@ mod tests {
             after.collection.banner_url,
             crate::profile::IMPERIAL_BANNER_PATH
         );
+    }
+
+    #[test]
+    fn expired_offers_are_excluded_from_active_counts() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let owner = hex::encode([0xa1; 32]);
+        let buyer = hex::encode([0xb2; 32]);
+        assert!(db.insert_test_item(&c, 7, &owner).is_ok());
+        assert!(db.set_meta("indexed_height", "100").is_ok());
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::OfferMade {
+                    offer_id: 1,
+                    buyer: buyer.clone(),
+                    coll_id: c.clone(),
+                    item_id: 7,
+                    amount_base: "1000".to_string(),
+                    expires_at: 50,
+                },
+                10,
+                "offer-expired",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::OfferMade {
+                    offer_id: 2,
+                    buyer,
+                    coll_id: c.clone(),
+                    item_id: 7,
+                    amount_base: "2000".to_string(),
+                    expires_at: 150,
+                },
+                11,
+                "offer-live",
+            )
+            .is_ok()
+        );
+        let active = db.list_offers(Some(&c), Some(7), 10).unwrap_or_default();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.first().map(|o| o.id), Some(2));
+        let expired = db
+            .list_expired_offers(Some(&c), Some(7), 10)
+            .unwrap_or_default();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired.first().map(|o| o.status.as_str()), Some("expired"));
+        let stats = db.get_stats().ok();
+        assert_eq!(stats.map(|s| s.active_offers), Some(1));
+        let detail = db.get_item(&c, 7).ok().flatten();
+        assert_eq!(detail.as_ref().map(|d| d.offers.len()), Some(1));
+        assert_eq!(detail.as_ref().map(|d| d.expired_offers.len()), Some(1));
+    }
+
+    #[test]
+    fn listings_include_image_url_from_item_media() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        let c = coll();
+        let seller = hex::encode([0xa1; 32]);
+        assert!(db.insert_test_item(&c, 7, &seller).is_ok());
+        assert!(
+            db.apply_resolved_metadata(
+                &c,
+                7,
+                "Painted item",
+                "[]",
+                "ipfs://bafyimage/7.jpg",
+                "ipfs://bafyimage/7-preview.jpg",
+            )
+            .is_ok()
+        );
+        assert!(
+            db.apply_market_event(
+                &MarketEvent::ListingCreated {
+                    listing_id: 1,
+                    seller,
+                    coll_id: c.clone(),
+                    item_id: 7,
+                    price_base: "5000000000000000".to_string(),
+                },
+                10,
+                "list-1",
+            )
+            .is_ok()
+        );
+        let listings = db.list_listings(Some(&c), 10).unwrap_or_default();
+        assert_eq!(
+            listings.first().map(|l| l.image_url.as_str()),
+            Some("/api/v1/ipfs/bafyimage/7-preview.jpg")
+        );
+    }
+
+    #[test]
+    fn activity_pagination_and_event_filter() {
+        let Ok(db) = Db::open(":memory:") else {
+            return;
+        };
+        assert!(db.seed_demo_data().is_ok());
+        let first = db
+            .list_activity_filtered(None, None, None, None, None, 3)
+            .unwrap_or_default();
+        assert_eq!(first.len(), 3);
+        let before = first.last().map(|a| a.id);
+        let next = db
+            .list_activity_filtered(None, None, None, None, before, 3)
+            .unwrap_or_default();
+        assert!(!next.is_empty());
+        assert!(next.iter().all(|a| Some(a.id) < before));
+        let sales = db
+            .list_activity_filtered(None, None, Some("Sale"), None, None, 20)
+            .unwrap_or_default();
+        assert!(sales.iter().all(|a| a.event_type == "Sale"));
+        assert!(!sales.is_empty());
     }
 }

@@ -57,6 +57,7 @@ pub fn cid_path_ok(path: &str) -> bool {
 pub struct ResolvedMetadata {
     pub name: String,
     pub image_uri: String,
+    pub preview_uri: String,
     pub traits: Value,
 }
 
@@ -85,6 +86,14 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<ResolvedMetadata, String> {
     if !image_uri.is_empty() && !image_uri.starts_with("ipfs://") {
         return Err("image must be an ipfs:// URI".to_string());
     }
+    let preview_uri = ["preview", "thumbnail", "image_preview", "preview_image"]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    if !preview_uri.is_empty() && !preview_uri.starts_with("ipfs://") {
+        return Err("preview must be an ipfs:// URI".to_string());
+    }
     let traits = obj
         .get("attributes")
         .cloned()
@@ -96,6 +105,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<ResolvedMetadata, String> {
     Ok(ResolvedMetadata {
         name,
         image_uri,
+        preview_uri,
         traits,
     })
 }
